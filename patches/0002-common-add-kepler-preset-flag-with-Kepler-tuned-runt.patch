@@ -1,0 +1,79 @@
+From 0763fad1f1b8bd9a68eaf782a525640797ccce06 Mon Sep 17 00:00:00 2001
+From: Kepler Patch Builder <kepler-patch@example.invalid>
+Date: Sat, 12 Dec 2026 16:37:41 +0000
+Subject: [PATCH 2/3] common: add --kepler-preset flag with Kepler-tuned
+ runtime defaults
+
+Small-VRAM Kepler cards (e.g. GT 710 2GB) need conservative batch sizes,
+context and offload settings to fit and run fast. Add a common flag
+accepted by llama-cli and llama-server:
+
+  --kepler-preset {balanced,gen-max,prefill-max,hybrid}
+
+which sets n_ctx/n_batch/n_ubatch/n_gpu_layers and pins flash_attn=off
+(the FA CUDA kernels are not validated for pre-Pascal, see GGML_CUDA_KEPLER).
+Explicit flags placed after the preset still override it.
+---
+ common/arg.cpp | 46 ++++++++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 46 insertions(+)
+
+diff --git a/common/arg.cpp b/common/arg.cpp
+index bd8b7c4..1457145 100644
+--- a/common/arg.cpp
++++ b/common/arg.cpp
+@@ -1758,6 +1758,52 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+                                    string_format("error: unknown value for --flash-attn: '%s'\n", value.c_str()));
+                            }
+                        }).set_env("LLAMA_ARG_FLASH_ATTN"));
++    add_opt(common_arg(
++        {"--kepler-preset"}, "{balanced,gen-max,prefill-max,hybrid}",
++        string_format(
++            "apply a bundle of settings tuned for legacy NVIDIA Kepler GPUs (compute capability 3.5/3.7, e.g. GeForce GT 710/GTX 780, Tesla K40/K80):\n"
++            "- balanced    : fits 0.5-2B Q4 models fully in VRAM (-c %d, -b 128, -ub 256, -fa off, -ngl all)\n"
++            "- gen-max     : maximize generation tok/s for 1-3B Q4 models (-c 1024, -b 64, -ub 128, -fa off, -ngl all)\n"
++            "- prefill-max : faster prompt processing, needs VRAM headroom (-c 2048, -b 256, -ub 512, -fa off, -ngl all)\n"
++            "- hybrid      : partial offload for 3-4B Q4 models (-c 1536, -b 96, -ub 128, -fa off, -ngl 8)\n"
++            "requires a Kepler-enabled CUDA build (-DGGML_CUDA_KEPLER=ON); pass this flag BEFORE other flags you want to override",
++            params.n_ctx),
++        [](common_params & params, const std::string & value) {
++            if (value == "balanced") {
++                params.n_ctx = 2048;
++                params.n_batch = 128;
++                params.n_ubatch = 256;
++                params.n_gpu_layers = -2; // all layers on GPU
++            } else if (value == "gen-max") {
++                params.n_ctx = 1024;
++                params.n_batch = 64;
++                params.n_ubatch = 128;
++                params.n_gpu_layers = -2;
++            } else if (value == "prefill-max") {
++                params.n_ctx = 2048;
++                params.n_batch = 256;
++                params.n_ubatch = 512;
++                params.n_gpu_layers = -2;
++            } else if (value == "hybrid") {
++                params.n_ctx = 1536;
++                params.n_batch = 96;
++                params.n_ubatch = 128;
++                params.n_gpu_layers = 8; // tune -ngl for your model size, see README-KEPLER
++            } else {
++                throw std::runtime_error(
++                    string_format("error: unknown --kepler-preset '%s'\n", value.c_str()));
++            }
++            // The FlashAttention CUDA kernels are not built for pre-Pascal GPUs
++            // (see GGML_CUDA_KEPLER in ggml/CMakeLists.txt). Force the classic
++            // attention path so that 'auto' cannot pick a FA type that the CUDA
++            // backend does not implement on Kepler.
++            params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_DISABLED;
++            fprintf(stderr,
++                    "%s: applied Kepler preset '%s' (n_ctx=%d, n_batch=%d, n_ubatch=%d, n_gpu_layers=%d, flash_attn=%s)\n",
++                    __func__, value.c_str(), params.n_ctx, params.n_batch, params.n_ubatch,
++                    params.n_gpu_layers, llama_flash_attn_type_name(params.flash_attn_type));
++        }
++    ).set_env("LLAMA_ARG_KEPLER_PRESET").set_examples({LLAMA_EXAMPLE_CLI, LLAMA_EXAMPLE_SERVER}));
+     add_opt(common_arg(
+         {"-p", "--prompt"}, "PROMPT",
+         "prompt to start generation with; for system message, use -sys",
+-- 
+2.47.3
+

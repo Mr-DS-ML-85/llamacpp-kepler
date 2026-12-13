@@ -1,0 +1,83 @@
+From 0d23ee555b23c81bc5e5769fe28de32402b0f9bd Mon Sep 17 00:00:00 2001
+From: Kepler Patch Builder <kepler-patch@example.invalid>
+Date: Sat, 12 Dec 2026 16:37:41 +0000
+Subject: [PATCH 1/3] cmake: add GGML_CUDA_KEPLER option for legacy NVIDIA
+ Kepler (sm_35/37) builds
+
+Kepler (compute capability 3.5/3.7: GT 710, GTX 660/780, Tesla K40/K80) was
+dropped from the default CUDA architecture list. CUDA 12 removed Kepler
+entirely, so these GPUs need a CUDA 11.x build (11.4 - 11.8) plus the NVIDIA
+470.xx legacy driver.
+
+Add a single-switch option that:
+  - errors out early on CUDA >= 12 with instructions
+  - sets CMAKE_CUDA_ARCHITECTURES to GGML_CUDA_KEPLER_ARCHS (default "35"
+    = SASS + PTX for compute_35, override with e.g. "35;37" for sm_37 parts)
+  - disables the FlashAttention CUDA kernels and CUDA graphs for the build:
+    the FA kernels compile for sm_35 but are not validated on pre-Pascal
+    hardware, and ggml automatically falls back to the classic attention path
+
+Without this, a CUDA 11.4 build silently produces no sm_35 code and fails at
+runtime with 'no kernel image is available for execution on the device'
+(see #18743).
+---
+ ggml/CMakeLists.txt               |  3 +++
+ ggml/src/ggml-cuda/CMakeLists.txt | 28 ++++++++++++++++++++++++++++
+ 2 files changed, 31 insertions(+)
+
+diff --git a/ggml/CMakeLists.txt b/ggml/CMakeLists.txt
+index 1990440..f0cf3cc 100644
+--- a/ggml/CMakeLists.txt
++++ b/ggml/CMakeLists.txt
+@@ -197,6 +197,9 @@ set(GGML_BLAS_VENDOR ${GGML_BLAS_VENDOR_DEFAULT} CACHE STRING
+ option(GGML_LLAMAFILE                       "ggml: use LLAMAFILE"                             ${GGML_LLAMAFILE_DEFAULT})
+ 
+ option(GGML_CUDA                            "ggml: use CUDA"                                  OFF)
++option(GGML_CUDA_KEPLER                     "ggml: build for legacy NVIDIA Kepler GPUs (compute capability 3.5/3.7), requires CUDA 11.x or older" OFF)
++set   (GGML_CUDA_KEPLER_ARCHS "35" CACHE STRING
++                                            "ggml: CUDA architectures to compile when GGML_CUDA_KEPLER=ON, e.g. \"35\" for GT 710, \"35;37\" for Tesla K40/K80")
+ set   (GGML_CUDA_CCCL_VERSION "" CACHE STRING "ggml: CCCL git tag to fetch, empty to use the version bundled with the installed CUDA Toolkit")
+ option(GGML_MUSA                            "ggml: use MUSA"                                  OFF)
+ option(GGML_CUDA_FORCE_MMQ                  "ggml: use mmq kernels instead of cuBLAS"         OFF)
+diff --git a/ggml/src/ggml-cuda/CMakeLists.txt b/ggml/src/ggml-cuda/CMakeLists.txt
+index 00d1156..1e8f086 100644
+--- a/ggml/src/ggml-cuda/CMakeLists.txt
++++ b/ggml/src/ggml-cuda/CMakeLists.txt
+@@ -18,6 +18,34 @@ find_package(CUDAToolkit)
+ if (CUDAToolkit_FOUND)
+     message(STATUS "CUDA Toolkit found")
+ 
++    if (GGML_CUDA_KEPLER)
++        # Kepler (compute capability 3.5/3.7, e.g. GT 710, GTX 660/780, Tesla K40/K80) was
++        # deprecated in CUDA 11.x and removed from CUDA 12.0. Building for it requires:
++        #   - CUDA toolkit 11.x (11.4 recommended, latest is 11.8)
++        #   - NVIDIA 470.xx legacy driver
++        #   - a host compiler supported by CUDA 11.4 (GCC <= 10, or <= 11 with CUDA 11.4.1+)
++        if (CUDAToolkit_VERSION VERSION_GREATER_EQUAL "12.0")
++            message(FATAL_ERROR
++                "GGML_CUDA_KEPLER: Kepler support was removed in CUDA 12.0. "
++                "Please install CUDA 11.x (e.g. 11.4) and rebuild.")
++        endif()
++
++        # Kept in the default "35" (= SASS + PTX for compute_35) so that sm_37 parts
++        # (Tesla K20/K80, GTX 780 Ti) can still JIT from the PTX. Override with
++        # GGML_CUDA_KEPLER_ARCHS="35;37" to also get native SASS for sm_37.
++        if (NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
++            set(CMAKE_CUDA_ARCHITECTURES ${GGML_CUDA_KEPLER_ARCHS})
++        endif()
++        message(STATUS "GGML_CUDA_KEPLER: building for Kepler, CMAKE_CUDA_ARCHITECTURES=${CMAKE_CUDA_ARCHITECTURES}")
++
++        # The FlashAttention CUDA kernels are not validated on pre-Pascal GPUs (and ggml
++        # automatically falls back to the classic attention path), CUDA graphs are not
++        # exercised on these builds: force the conservative configuration.
++        set(GGML_CUDA_FA     OFF)
++        set(GGML_CUDA_GRAPHS OFF)
++        message(STATUS "GGML_CUDA_KEPLER: FlashAttention kernels and CUDA graphs disabled")
++    endif()
++
+     if (NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
+         # native == GPUs available at build time
+         # 50     == Maxwell, lowest CUDA 12 standard
+-- 
+2.47.3
+

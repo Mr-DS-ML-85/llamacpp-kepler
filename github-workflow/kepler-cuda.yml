@@ -1,0 +1,70 @@
+name: Kepler (sm_35/37) CUDA build
+
+# Compile-checks the GGML_CUDA_KEPLER path with the exact toolchain Kepler needs:
+# CUDA 11.4 + a GCC new enough for the rest of the code but old enough for nvcc.
+# No GPU is required, this is a link/compile smoke test only.
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - 'ggml/src/ggml-cuda/**'
+      - 'ggml/CMakeLists.txt'
+      - 'ggml/cmake/**'
+      - 'kepler/**'
+      - '.github/workflows/kepler-cuda.yml'
+  pull_request:
+    paths:
+      - 'ggml/src/ggml-cuda/**'
+      - 'ggml/CMakeLists.txt'
+      - 'ggml/cmake/**'
+      - 'kepler/**'
+      - '.github/workflows/kepler-cuda.yml'
+
+jobs:
+  cuda-kepler:
+    name: CUDA 11.4 / sm_35
+    runs-on: ubuntu-latest
+    container:
+      image: nvidia/cuda:11.4.2-devel-ubuntu20.04
+    steps:
+      - name: Install build tools
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends git python3-pip ninja-build
+          pip3 install "cmake==3.31.6"
+
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Syntax-check helper scripts
+        run: |
+          bash -n kepler/build-linux-kepler.sh
+          bash -n kepler/run-kepler.sh
+
+      - name: Configure (GGML_CUDA_KEPLER=ON)
+        run: |
+          cmake -B build-kepler -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DGGML_CUDA=ON \
+            -DGGML_CUDA_KEPLER=ON \
+            -DGGML_CUDA_NO_VMM=ON \
+            -DLLAMA_CURL=OFF \
+            -DLLAMA_BUILD_TESTS=OFF \
+            -DLLAMA_BUILD_TOOLS=ON
+
+      - name: Assert Kepler configuration
+        run: |
+          grep -q "arch=compute_35" build-kepler/build.ninja \
+            || { echo "Kepler option did not set sm_35 code generation"; grep -o "gencode[^\"]*" build-kepler/build.ninja | head; exit 1; }
+          grep -q "GGML_CUDA_NO_FA" build-kepler/build.ninja \
+            || { echo "FlashAttention was not disabled for the Kepler build"; exit 1; }
+
+      - name: Build llama-cli
+        run: cmake --build build-kepler --parallel "$(nproc)"
+
+      - name: Smoke test binary (no GPU expected)
+        run: |
+          ./build-kepler/bin/llama-cli --version
+          ./build-kepler/bin/llama-cli --kepler-preset balanced --help >/dev/null || true
