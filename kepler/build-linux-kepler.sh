@@ -20,6 +20,10 @@
 #   CUDA_ARCHS     CUDA architectures (default: 35 = SASS+PTX for compute_35)
 #                  use "35;37" to also emit native SASS for sm_37 (Titan, K20, K80)
 #   HOST_CC        explicit host compiler binary for nvcc (e.g. g++-10)
+#   KEPLER_KV_STREAM  build the MFlashKV-style streaming attention kernels so the
+#                  KV cache can live in host RAM (LLAMA_KV_HOST=1) with in-kernel
+#                  q8_0/q4_0 dequant. Default: ON (the kernels are small and are
+#                  never selected on non-Kepler GPUs)
 #   EXTRA_CMAKE    extra -D arguments for CMake
 #
 set -euo pipefail
@@ -27,6 +31,7 @@ set -euo pipefail
 BUILD_DIR="${1:-build-kepler}"
 CUDA_PATH="${CUDA_PATH:-/usr/local/cuda}"
 CUDA_ARCHS="${CUDA_ARCHS:-35}"
+KEPLER_KV_STREAM="${KEPLER_KV_STREAM:-ON}"
 EXTRA_CMAKE="${EXTRA_CMAKE:-}"
 
 say() { printf 'build-linux-kepler.sh: %s\n' "$*" >&2; }
@@ -83,6 +88,7 @@ cmake -B "${BUILD_DIR}" -G Ninja \
     -DGGML_CUDA=ON \
     -DGGML_CUDA_KEPLER=ON \
     -DGGML_CUDA_KEPLER_ARCHS="${CUDA_ARCHS}" \
+    -DGGML_CUDA_KEPLER_KV_STREAM="${KEPLER_KV_STREAM}" \
     -DCMAKE_CUDA_COMPILER="${NVCC}" \
     -DCUDAToolkit_ROOT="${CUDA_PATH}" \
     -DCMAKE_CUDA_HOST_COMPILER="${HOST_CC}" \
@@ -90,7 +96,17 @@ cmake -B "${BUILD_DIR}" -G Ninja \
 
 cmake --build "${BUILD_DIR}" -j"$(nproc)"
 
-BIN="${BUILD_DIR}/bin/llama-cli"
+# the main executable is llama-app (older trees: llama-cli); in some trees the
+# llama-app target writes the binary as plain "llama"
+if [ -x "${BUILD_DIR}/bin/llama-app" ]; then
+    BIN="${BUILD_DIR}/bin/llama-app"
+elif [ -x "${BUILD_DIR}/bin/llama" ]; then
+    BIN="${BUILD_DIR}/bin/llama"
+else
+    BIN="${BUILD_DIR}/bin/llama-cli"
+fi
 say "done. smoke test:"
 say "  ${BIN} --list-devices"
 say "  ${BIN} -m <model.gguf> --kepler-preset balanced -ngl all -p 'Hello Kepler' -n 64"
+say "  kepler/run-kepler.sh <model.gguf> auto --kv int8        # + TurboQuant rotation"
+say "  kepler/run-kepler.sh <model.gguf> auto --kv k8v4 --host-kv  # KV cache in host RAM"

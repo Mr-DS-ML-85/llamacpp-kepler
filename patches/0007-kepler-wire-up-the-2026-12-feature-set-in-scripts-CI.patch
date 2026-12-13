@@ -1,0 +1,795 @@
+From 9a4644a1b311aaf42190e79e644291a424b7e898 Mon Sep 17 00:00:00 2001
+From: Kepler Patch Builder <kepler-patch@example.invalid>
+Date: Sun, 13 Dec 2026 03:26:20 +0000
+Subject: [PATCH 7/7] kepler: wire up the 2026-12 feature set in scripts, CI
+ and docs
+
+- run-kepler.sh: --kv-rot (TurboQuant rotation seed, default 1 for quantized
+  presets, LLAMA_KV_ROT_SIGNS), --host-kv (LLAMA_KV_HOST, MFlashKV-style
+  host-RAM KV cache; unlocks the full K8V4/K4V4 presets on a
+  GGML_CUDA_KEPLER_KV_STREAM build), llama-app/llama/llama-cli binary
+  detection (upstream renamed the binary), refreshed --quants sheet
+- build-linux-kepler.sh: KEPLER_KV_STREAM=ON pass-through (default), binary
+  name detection
+- CI: build with GGML_CUDA_KEPLER_KV_STREAM=ON, assert the define, run the
+  cuda13to11 selftest in the CUDA 11.4 container, smoke-test whichever
+  binary name the tree produces
+- README-KEPLER.md: TurboQuant section rewritten for what patch 0004 ships
+  (randomized Hadamard rotation on the upstream Hadamard stage), new
+  MFlashKV-style --host-kv section (design table, VRAM math, PCIe-derived
+  speed ceilings, honest limits), new 'Custom drivers' section (nvdriver /
+  open-gpu-kernel-modules / nouveau / 470 legacy, all checked), new
+  cuda13to11 section (compat matrix verified against the cuda-11.4
+  packages), FAQ and links updated, llama-app naming
+---
+ .github/workflows/kepler-cuda.yml |  23 ++-
+ README-KEPLER.md                  | 284 +++++++++++++++++++++++-------
+ kepler/build-linux-kepler.sh      |  18 +-
+ kepler/run-kepler.sh              | 124 ++++++++++---
+ 4 files changed, 361 insertions(+), 88 deletions(-)
+
+diff --git a/.github/workflows/kepler-cuda.yml b/.github/workflows/kepler-cuda.yml
+index 084c565..f17d768 100644
+--- a/.github/workflows/kepler-cuda.yml
++++ b/.github/workflows/kepler-cuda.yml
+@@ -13,6 +13,7 @@ on:
+       - 'ggml/CMakeLists.txt'
+       - 'ggml/cmake/**'
+       - 'kepler/**'
++      - 'scripts/cuda13to11.py'
+       - '.github/workflows/kepler-cuda.yml'
+   pull_request:
+     paths:
+@@ -20,6 +21,7 @@ on:
+       - 'ggml/CMakeLists.txt'
+       - 'ggml/cmake/**'
+       - 'kepler/**'
++      - 'scripts/cuda13to11.py'
+       - '.github/workflows/kepler-cuda.yml'
+ 
+ jobs:
+@@ -43,12 +45,19 @@ jobs:
+           bash -n kepler/build-linux-kepler.sh
+           bash -n kepler/run-kepler.sh
+ 
++      - name: cuda13to11 translator selftest (translated snippets must compile for sm_35)
++        run: |
++          # the container ships nvcc 11.4 and g++ 9 - exactly the toolchain the
++          # translator targets; the FP8 shim part runs on the host CPU
++          python3 scripts/cuda13to11.py --selftest --check --arch sm_35
++
+       - name: Configure (GGML_CUDA_KEPLER=ON)
+         run: |
+           cmake -B build-kepler -G Ninja \
+             -DCMAKE_BUILD_TYPE=Release \
+             -DGGML_CUDA=ON \
+             -DGGML_CUDA_KEPLER=ON \
++            -DGGML_CUDA_KEPLER_KV_STREAM=ON \
+             -DGGML_CUDA_NO_VMM=ON \
+             -DLLAMA_CURL=OFF \
+             -DLLAMA_BUILD_TESTS=OFF \
+@@ -60,11 +69,19 @@ jobs:
+             || { echo "Kepler option did not set sm_35 code generation"; grep -o "gencode[^\"]*" build-kepler/build.ninja | head; exit 1; }
+           grep -q "GGML_CUDA_NO_FA" build-kepler/build.ninja \
+             || { echo "FlashAttention was not disabled for the Kepler build"; exit 1; }
++          grep -q "GGML_CUDA_KEPLER_KV_STREAM" build-kepler/build.ninja \
++            || { echo "KV streaming kernels were not enabled"; exit 1; }
+ 
+-      - name: Build llama-cli
++      - name: Build llama-app
+         run: cmake --build build-kepler --parallel "$(nproc)"
+ 
+       - name: Smoke test binary (no GPU expected)
+         run: |
+-          ./build-kepler/bin/llama-cli --version
+-          ./build-kepler/bin/llama-cli --kepler-preset balanced --help >/dev/null || true
++          # binary name varies by tree: llama-app target may write llama-app or llama
++          for BIN in ./build-kepler/bin/llama-app ./build-kepler/bin/llama ./build-kepler/bin/llama-cli; do
++            [ -x "${BIN}" ] && break
++          done
++          echo "binary: ${BIN}"
++          "${BIN}" --version
++          "${BIN}" --kepler-preset balanced --help >/dev/null || true
++          "${BIN}" --list-devices || true
+diff --git a/README-KEPLER.md b/README-KEPLER.md
+index ebf3c26..371b12f 100644
+--- a/README-KEPLER.md
++++ b/README-KEPLER.md
+@@ -6,15 +6,22 @@ current llama.cpp `main`, targeted at small cards like the **GeForce GT 710 2GB
+ * a single-switch CMake option `GGML_CUDA_KEPLER=ON` that produces a working `sm_35`/`sm_37` CUDA build,
+ * a runtime flag `--kepler-preset {balanced,gen-max,prefill-max,hybrid}` with VRAM-tuned defaults,
+ * KV-cache quantization presets — `--kv int8`, `--kv int4`, `--kv k8v4`, `--kv k4v4` — composed from
+-  stock llama.cpp flags and wired for the FlashAttention-less Kepler build,
++  stock llama.cpp flags, with the TurboQuant-style randomized KV rotation (`--kv-rot`, patch 0004),
++* MFlashKV-style **host-RAM KV cache** (`--host-kv`, patch 0005): the streaming attention kernels
++  (`GGML_CUDA_KEPLER_KV_STREAM`) fetch the KV cache tile by tile over PCIe with in-kernel q8_0/q4_0
++  dequant — which also unlocks the full K8V4/K4V4 presets on Kepler,
++* `scripts/cuda13to11.py` + `cuda13-compat.cuh` (patch 0006): a tested source translator that
++  compiles CUDA 12/13-era kernel code down to CUDA 11.4 / sm_35,
+ * a complete GGUF format guide (legacy quants, K-quants, i-quants, TQ1_0/TQ2_0 ternary, the new
+-  Q1_0/Q2_0, MXFP4/NVFP4/FP8) plus Unsloth Dynamic (UD) GGUF guidance and TurboQuant research,
+-* build + run helper scripts and a CI workflow that keeps the Kepler path compiling.
++  Q1_0/Q2_0, MXFP4/NVFP4/FP8) plus Unsloth Dynamic (UD) GGUF guidance,
++* build + run helper scripts and a CI workflow that keeps the Kepler path compiling (and runs the
++  translator self-test in the CUDA 11.4 container).
+ 
+ Everything is based on **upstream `main` only** (verified on `65c49a2e`, 2026-12-12; the quantization
+ and KV-cache facts below were re-checked against current `main` sources on 2026-12-13: `ggml.h`,
+-`ggml-common.h`, `common/arg.cpp`, `mmq.cu`, `mmvq.cu`, `fattn.cu`, `ggml-cuda.cu`, `common.cuh`)
+-— no forks.
++`ggml-common.h`, `common/arg.cpp`, `mmq.cu`, `mmvq.cu`, `fattn.cu`, `ggml-cuda.cu`, `common.cuh`,
++`llama-kv-cache.cpp`, `llama-graph.cpp`) — no forks. Note the binary name: current `main` calls the
++main executable `llama-app`; older trees called it `llama-cli` — the scripts detect both.
+ 
+ ---
+ 
+@@ -56,9 +63,9 @@ setting the architectures the supported way (`CMAKE_CUDA_ARCHITECTURES`).
+ 
+ Build verified end-to-end with the exact NVIDIA `cuda-11.4` packages (`nvcc V11.4.152`,
+ the `cuda-nvcc`/`cuda-cudart`/`libcublas`/`cuda-cccl`/`cuda-nvml-dev` 11.4 debs) and GCC 10:
+-the full `ggml-cuda` backend and `llama-cli` compile and link for `sm_35` with zero source
++the full `ggml-cuda` backend and `llama-app` compile and link for `sm_35` with zero source
+ changes, and `cuobjdump --list-elf` confirms 114 native Kepler SASS kernel images embedded in
+-the resulting `llama-cli` binary (plus `compute_35` PTX so sm_37 parts can JIT) — including the
++the resulting `llama-app` binary (plus `compute_35` PTX so sm_37 parts can JIT) — including the
+ quantized decode kernels, which is what makes every GGUF format below work. Runtime on
+ physical Kepler hardware was not possible in that environment — run the smoke test above after
+ your first build.
+@@ -70,16 +77,20 @@ git clone https://github.com/<you>/llama.cpp && cd llama.cpp
+ kepler/build-linux-kepler.sh                  # configures + builds build-kepler/
+ 
+ # smoke test
+-./build-kepler/bin/llama-cli --list-devices
+-./build-kepler/bin/llama-cli -m model-1b-q4.gguf --kepler-preset balanced -ngl all \
++./build-kepler/bin/llama-app --list-devices
++./build-kepler/bin/llama-app -m model-1b-q4.gguf --kepler-preset balanced -ngl all \
+     -p "Hello Kepler" -n 64
+ 
+ # let the helper size everything for your card + model:
+ kepler/run-kepler.sh model-3b-q4.gguf auto
+ 
+-# ... with INT8 KV cache quantization (frees ~23% of KV memory, no FlashAttention needed):
++# ... with INT8 KV cache quantization + the TurboQuant randomized rotation
++# (frees ~23% of KV memory, quality-neutral in exact math):
+ kepler/run-kepler.sh model-3b-q4.gguf auto --kv int8
+ 
++# MFlashKV-style: whole KV cache in host RAM, full K8V4 on the 2 GB card:
++kepler/run-kepler.sh model-3b-q4.gguf auto --kv k8v4 --host-kv
++
+ # what quant formats exist (weights + KV cache)?
+ kepler/run-kepler.sh --quants
+ ```
+@@ -90,7 +101,9 @@ If you are starting from pristine upstream `main`:
+ 
+ ```bash
+ git clone https://github.com/ggml-org/llama.cpp && cd llama.cpp
+-git am /path/to/patches/00*.patch      # 0001 cmake option, 0002 CLI flag, 0003 kepler extras
++git am /path/to/patches/00*.patch      # 0001 cmake, 0002 CLI flag, 0003 kepler extras,
++                                       # 0004 TurboQuant rotation, 0005 KV streaming,
++                                       # 0006 cuda13to11 translator, 0007 script refresh
+ ```
+ 
+ ## Build options
+@@ -99,6 +112,7 @@ git am /path/to/patches/00*.patch      # 0001 cmake option, 0002 CLI flag, 0003
+ |---|---|---|
+ | `GGML_CUDA_KEPLER=ON` | OFF | one switch: builds Kepler targets, refuses CUDA ≥ 12 with a clear error, disables the FlashAttention kernels (compile fine for sm_35 but are not validated on pre-Pascal hardware; ggml automatically falls back to the classic attention path) and CUDA graphs for this build |
+ | `GGML_CUDA_KEPLER_ARCHS` | `35` | CMake architecture list. `35` = SASS + PTX for compute_35 — the PTX lets sm_37 parts (GTX 780 Ti / Titan / K20 / K80) JIT. Use `35;37` for native sm_37 SASS too |
++| `GGML_CUDA_KEPLER_KV_STREAM` | OFF | build the MFlashKV-style streaming attention kernels (`kepler-stream.cu`): on compute capability 3.x they claim the flash-attention op for the shapes they implement, stream host-resident KV tiles over PCIe (2 in flight) and dequantize q8_0/q4_0 in-kernel. Never selected on other GPUs; with this OFF a Kepler build behaves exactly like patch 0001-0003 |
+ | `CMAKE_CUDA_ARCHITECTURES` | — | if you set it yourself it wins over the preset, for mixing e.g. `35;86` (rare) |
+ 
+ Manual build:
+@@ -114,7 +128,7 @@ cmake --build build-kepler -j$(nproc)
+ 
+ ## Runtime presets — `--kepler-preset`
+ 
+-Accepted by `llama-cli` and `llama-server`. Put it **before** other flags so explicit flags can override:
++Accepted by `llama-app` (older trees: `llama-cli`) and `llama-server`. Put it **before** other flags so explicit flags can override:
+ 
+ | Preset | `-c` | `-b` | `-ub` | `-ngl` | `-fa` | Intended use |
+ |---|---|---|---|---|---|---|
+@@ -300,13 +314,16 @@ cache works with the classic attention path, which is exactly what Kepler builds
+ 
+ Consequences for this repository:
+ 
+-* `--kv int8` and `--kv int4` (K-side quantization) are **fully available** on Kepler,
+-* `--kv k8v4` / `--kv k4v4` degrade to their K side on Kepler (the script prints why),
+-* forcing `-fa on` in a Kepler build would schedule attention on the CPU — do not.
++* `--kv int8` and `--kv int4` (K-side quantization) are **fully available** on every Kepler build,
++* `--kv k8v4` / `--kv k4v4` need attention that accepts a quantized V. Two ways on this card:
++  on another GPU (FA-capable build, cc ≥ 6.0) as before, or on Kepler itself with `--host-kv`
++  on a `GGML_CUDA_KEPLER_KV_STREAM` build — the streaming kernels implement the
++  flash-attention op for sm_35, so llama.cpp keeps FA enabled and the quantized-V path works,
++* forcing `-fa on` in a stock Kepler build (no KV_STREAM) would schedule attention on the CPU — do not.
+ 
+ ### `run-kepler.sh --kv` presets
+ 
+-| Preset | Flags emitted on Kepler build | Flags on an FA-capable build (cc ≥ 6.0 or `KEPLER_KV_FORCE_V=1`) | KV memory vs f16 |
++| Preset | Flags on a stock Kepler build | Flags with `--host-kv` (KV_STREAM build) or on cc ≥ 6.0 | KV memory vs f16 |
+ |---|---|---|---|
+ | `f16` (default) | — | — | 100% |
+ | `int8` (aliases `int`, `8`) | `-ctk q8_0` | same | ~77% |
+@@ -314,6 +331,10 @@ Consequences for this repository:
+ | `k8v4` | `-ctk q8_0` (V stays f16) | `-ctk q8_0 -ctv q4_0 -fa on` | ~77% / ~41% |
+ | `k4v4` | `-ctk q4_0` (V stays f16) | `-ctk q4_0 -ctv q4_0 -fa on` | ~64% / ~28% |
+ 
++For every quantized preset the script also sets the TurboQuant rotation seed
++(`LLAMA_KV_ROT_SIGNS=1`, see the next sections); `--kv-rot 0` keeps only the plain upstream
++Hadamard rotation.
++
+ ### What you save
+ 
+ Per-token KV bytes = 2 × layers × kv_heads × head_dim × bytes/elem. Worked examples
+@@ -352,7 +373,7 @@ measurements note TQ quants are also *fast to dequantize* on CPU, which helps hy
+ They are meaningless for non-ternary checkpoints. Kepler status: **works** — integer-only
+ kernels, compiled for sm_35 with this patch series.
+ 
+-**2. Google TurboQuant — extreme *KV cache* quantization — NOT in upstream llama.cpp.**
++**2. Google TurboQuant — extreme *KV cache* quantization — the rotation stage is here (patch 0004).**
+ A Google Research + NYU method ([arXiv 2504.19874], "TurboQuant: Online Vector Quantization
+ with Near-optimal Distortion Rate", ICLR 2026; authors Zandieh, Daliri, Hadian, Mirrokni).
+ One fixed random rotation per vector makes coordinates near-Gaussian, then a small precomputed
+@@ -363,32 +384,52 @@ theoretical distortion lower bound at every bit width, ≥6x KV memory cut with
+ haystack intact, and up to 8x attention-logit speedup for 4-bit keys on H100
+ ([morphllm], [kaitchup], Google blog 2026-03-24).
+ 
++What this repo ships (patch 0004) is the paper's **randomized rotation** built on the rotation
++machinery upstream `main` already has: `main` rotates quantized K/V caches with a Walsh-Hadamard
++matrix (the deterministic stage — one reason `q8_0` K cache quality is as good as the community
++reports). TurboQuant's transform is *random*; the standard randomized Hadamard is R = D·H with a
++seeded ±1 sign diagonal D. Patch 0004 adds exactly that as `LLAMA_KV_ROT_SIGNS=<seed>`:
++
++* the Hadamard matrix stays a plain Walsh-Hadamard because the backends' FWHT fast paths
++  (`GGML_HINT_SRC0_IS_HADAMARD` — shared-memory FWHT, `src0` never read) do not read the
++  matrix data at all; the diagonal is applied as elementwise muls around the Hadamard op
++  (`llama_kv_rot_fwd`: R·x = D·(H·x), `llama_kv_rot_inv`: R⁻¹·x = H·(D·x)),
++* R is orthogonal, so exact attention scores and outputs are unchanged — only the
++  quantization noise of the cached K/V improves (incoherence processing before quantization),
++* it composes with every cache type (`--kv int8/int4/k8v4/k4v4`), rotates K and V, and also
++  randomizes the K-RoPE shift path (rotate-back → RoPE → rotate-fwd),
++* it is skipped where the rotation belongs to the model format instead of the cache
++  quantization (lightning-indexer/lid models incl. DeepSeek V4.1 — those fold the Hadamard
++  into their latent tables, and are detected and left alone with a log line),
++* `run-kepler.sh` sets seed 1 automatically for quantized presets; `--kv-rot 0` opts out.
++
+ Status in the ecosystem (as of 2026-12):
+ 
+ * **vLLM**: merged a TurboQuant attention backend on 2026-04-15 ([morphllm]).
+-* **llama.cpp**: *not merged*. There is an upstream tracking thread —
+-  [discussion #20969] "TurboQuant — Extreme KV Cache Quantization" — and prototype forks:
+-  TheTom's [llama-cpp-turboquant] adds native cache types **`turbo3`** (3.25 bits/value, 4.9x
+-  compression, MSE 0.034) and **`turbo4`** (4.25 bits/value, 3.8x, MSE 0.009), first on Metal,
+-  CUDA partially done, CPU by another contributor. Reported on an M5 Max with a 35B MoE:
+-  initially 10.7 tok/s vs 85.5 for q8_0 (8x slower), optimized later to **98.7-99.5% of q8_0
+-  speed through 32K context**, perplexity +1.1% (5.471 vs 5.414). Upstream `main` currently
+-  carries only the *rotation stage* of the idea ([morphllm]) — which is one reason `q8_0` K
+-  cache quality is as good as the community reports.
+-* **Verdict for this repo**: the upstream-only constraint means no `turbo3/turbo4` types here —
+-  you cannot get them without adopting fork code. The available 90% solution is `--kv int8`
+-  (K=q8_0, -23% KV memory, no quality drama). When TurboQuant lands in `main` it will arrive
+-  as ordinary cache types and slot into `--kv` presets the same way.
+-
+-## KV cache in RAM / on SSD? MiniMax MFlashKV and what you can actually do
+-
+-llama.cpp has **no feature today that keeps the KV cache in system RAM or on disk** while
+-offloading compute to the GPU — for GPU-offloaded layers the KV lives in VRAM, and for CPU
+-layers in RAM. The levers that do exist on this card:
++* **llama.cpp `main`**: the rotation stage only; no `turbo3/turbo4` cache types. Tracking
++  thread: [discussion #20969] "TurboQuant — Extreme KV Cache Quantization". TheTom's prototype
++  [llama-cpp-turboquant] fork adds **`turbo3`** (3.25 bits/value, 4.9x compression, MSE 0.034)
++  and **`turbo4`** (4.25 bits/value, 3.8x, MSE 0.009) as native cache types — first on Metal,
++  CUDA partially done; reported on an M5 Max with a 35B MoE: initially 10.7 tok/s vs 85.5
++  for q8_0, optimized to **98.7-99.5% of q8_0 speed through 32K context**, perplexity +1.1%
++  (5.471 vs 5.414).
++* **Verdict for this repo**: with the upstream-only constraint you get the full randomized
++  transform stage on every quantized cache (quality lever, free), but *not* the 2.5-3.5-bit
++  VQ codebook — those `turbo3/turbo4` types live in fork code. The memory levers here are
++  `--kv int8/int4` (stock block quants through the random rotation) and K8V4/K4V4 once
++  `--host-kv` unlocks the V side (patch 0005). When TurboQuant lands in `main` it will
++  arrive as ordinary cache types and slot into `--kv` presets the same way.
++
++## KV cache in RAM / on SSD?
++
++Stock llama.cpp keeps the KV of GPU-offloaded layers in VRAM and of CPU layers in RAM;
++the levers on this card:
+ 
+ * **Hybrid `-ngl`**: CPU-side layers keep their KV in system RAM automatically (`run-kepler.sh`
+   `medium`/`large` computes this for you).
+ * **KV quantization** (`--kv`, above) — same goal, different axis.
++* **`--host-kv`** (`LLAMA_KV_HOST=1`, patch 0005): keep the *whole* KV cache in host RAM on
++  100 %-offloaded runs too, streamed by the Kepler attention kernels — next section.
+ * `--cache-reuse N`: reuses cached prompt chunks across requests instead of re-prefilling —
+   big win for chat/agent-style workloads on slow prefill hardware.
+ * `mmap` (default): weights are paged in from disk on demand — only useful when layers run
+@@ -396,15 +437,120 @@ layers in RAM. The levers that do exist on this card:
+ * Third-party [llama-swap]: swaps whole models in/out of VRAM between requests — model
+   swapping, not KV offload.
+ 
+-For context on where the industry is going: **MiniMax open-sourced MFlashKV** in November 2026
+-([minimax blog], [StorageReview], [Tom's Hardware], [TechRadar]) — a GPU/NPU-driven NVMe I/O
+-engine that serves KV cache **from SSDs in 4 KiB blocks over UDMA, bypassing the host CPU**,
+-built on prefill-decode disaggregation and MSA2 (MiniMax Sparse Attention 2) prefetching blocks
+-two layers ahead. It currently targets Huawei Ascend 950DT accelerators running MiniMax M4;
+-their blog reports SSD-backed KV matched an all-HBM baseline on time-per-output-token at
+-roughly 99.4% lower cost per GB than HBM (their numbers, Nov 2026 prices). Impressive —
+-and completely inapplicable to a GT 710 homelab box: it is a datacenter serving engine for
+-accelerator clusters, not something a 2 GB Kepler card or llama.cpp can plug into today.
++## MFlashKV-style host-RAM KV cache (patch 0005, `--host-kv`)
++
++**MiniMax open-sourced MFlashKV** (2026-12-07, [minimax blog], [MiniMax-AI/MFlashKV],
++arXiv:2612.09588): an accelerator-driven NVMe I/O engine that serves sparse-attention KV caches
++from SSDs in 4 KiB blocks, fetching the blocks MSA2 selects two layers ahead while the model
++keeps computing — SSD-backed KV matched an all-HBM baseline on their M4 traces at ~99.4 %
++lower cost per GB (their numbers, Nov 2026 prices).
++
++A GT 710 cannot talk to an NVMe pool — but the *pattern* translates to a homelab card, and
++patch 0005 implements exactly that translation (`ggml/src/ggml-cuda/kepler-stream.cu`):
++
++| MFlashKV (datacenter) | this repo (`--host-kv`) |
++|---|---|
++| KV blocks on remote NVMe SSD | KV cache in pinned host RAM (`LLAMA_KV_HOST=1`, placed in the backend's host buffer) |
++| accelerator-driven UDMA reads | `cudaMemcpyAsync` tile reads issued from the GPU-side launcher on a dedicated prefetch stream |
++| 4 KiB blocks, batched | 256-row KV tiles (one contiguous slab per tensor — the cache is row-major per token), 2 tiles in flight |
++| prefetch two layers ahead | ring buffer of 3 staging slots: while tile N computes, tile N+1 is already on the wire |
++| custom kernels read the blocks | fused online-softmax (flash) kernel reads the ring, dequantizes q8_0/q4_0 **in-kernel** (INT8/K8V4 traffic shrink) and writes only the attention output |
++
++Selection is conservative: the kernels only claim the flash-attention op on compute
++capability 3.x, for head dims divisible by 32 and the shapes they implement (no sinks/bias/kv-row-lists
++— llama.cpp automatically falls back to the classic attention path for those models). On any
++non-Kepler GPU they are never selected.
++
++What it buys on a 2 GB card (GT 710, PCIe 2.0 x8):
++
++* **VRAM**: the whole KV share of the budget comes back. A 3B model at 2048 ctx has ≈ 224 MB of
++  f16 KV — that is 2-3 more offloaded layers, or room for a larger context. With `--kv k8v4`
++  the host-side cache is also ~59 % smaller to stream.
++* **K8V4/K4V4 unlocked**: with the streaming kernels answering the FA probe, llama.cpp keeps
++  FlashAttention enabled on sm_35, so the quantized-V presets run their full form on this card.
++* **Speed expectation (derived, not measured)**: decode reads the whole KV once per token
++  through the pipe: PCIe 2.0 x8 ≈ 4 GB/s → f16 KV of 64 MB (1B @ 2048) ≈ ~60 tok/s ceiling,
++  224 MB (3B @ 2048) ≈ ~17 tok/s; with K8V4 ~1.6-2.4× that. Real generation will land below
++  these ceilings — benchmark with `llama-bench`.
++
++Honest limits: this is compute-light, bandwidth-heavy streaming — it makes *capacity* possible,
++not fast. The pinned-host allocation means the KV needs that much free system RAM. And unlike
++MFlashKV (which co-designs a sparse-attention model to touch few blocks), dense attention
++streams the whole cache — the SSD tier of the original design is *not* reproducible on PCIe,
++which is why this implementation stops at host RAM.
++
++## Custom drivers: why none of them can give Kepler CUDA 13
++
++People are indeed writing clean-room NVIDIA drivers, and the projects are real (checked
++2026-12-13) — but none of them changes the Kepler situation, for a structural reason:
++
++> **PTX JIT is forward-only.** A driver loads PTX compiled for `.target sm_XX` onto hardware
++> of capability ≥ XX only. CUDA 13 emits PTX for sm_75+ at the oldest; CUDA 12 dropped sm_35
++> code generation entirely. No driver — proprietary, legacy or clean-room — can translate
++> *down*: the missing instructions (warp matrices, cp.async, mbarrier, TMA, clusters) are
++> hardware features a 2012/2013 GK chip lacks.
++
++The landscape:
++
++| Project | What it is | Kepler? |
++|---|---|---|
++| **[nvdriver]** (github.com/nvdriver/nvdriver) | clean-room `#![no_std]` **Rust** Linux kernel driver (`nvidia_rs.ko`), MIT, drop-in for unmodified `libcuda.so`/UVM/PyTorch/cuDNN/NCCL/llama.cpp; supports pre-GSP (Maxwell, Pascal, Volta) through Turing, Ampere, Hopper, Ada, Blackwell, Rubin | **No — Maxwell is the oldest supported generation** |
++| **[NVIDIA open-gpu-kernel-modules]** | the official open kernel modules (dual GPL/MIT, since R515) | No — Turing and newer only |
++| **[nouveau]** | the classic open-source driver; good Kepler *graphics* (Vulkan on Kepler+) | No CUDA compute stack at all |
++| **NVIDIA 470.xx legacy** (last: 470.256.02) | the proprietary legacy branch | **Yes — the only driver with working Kepler CUDA**, paired with the CUDA 11.x runtime |
++
++So for sm_35 the driver side is solved and frozen (470 legacy), and the only freedom is on
++the compiler side — which is exactly what the rest of this repo is about: nvcc 11.4-11.8 can
++still emit sm_35 SASS, so CUDA 12/13-era *source* is the sole route new kernels ever reach
++a Kepler card. That is what `scripts/cuda13to11.py` (next section) is for.
++
++## Bringing CUDA 12/13 kernels to sm_35: `scripts/cuda13to11.py` (patch 0006)
++
++A source translator that scans `.cu`/`.cuh` files for CUDA 12/13-era constructs, reports each
++with a rule id + rationale, and (`--fix`) rewrites the mechanical ones into CUDA-11.4-
++compilable form. Rewritten files include `ggml/src/ggml-cuda/cuda13-compat.cuh`, which
++provides sm_35-safe stand-ins — each verified against the actual cuda-11.4 packages:
++
++| CUDA 12/13 construct | What CUDA 11.4 does | Compat provides |
++|---|---|---|
++| `<cuda/barrier>` | `#error "...only supported for sm_70 and up"` | `cuda::barrier` (sense-reversing, shared-memory atomics) |
++| `<cuda/atomic>` (`cuda::atomic_ref`) | `#error "...sm_60 and up on *nix"`; libcudacxx 1.4 has no `atomic_ref` | CAS-loop `atomic_ref` (4/8-byte types) |
++| `cuda::pipeline`, `cuda::memcpy_async` | cp.async is sm_80 hardware | degenerate synchronous pipeline (+ `__syncthreads()` for block scope) — semantics preserved, overlap lost (sm_35 never had any) |
++| `cudaLaunchConfig_t` / `cudaLaunchKernelEx` / `cudaLaunchAttribute` | **do not exist** (all three arrived in CUDA 11.8) | minimal config struct + classic `<<<>>>` launch (PDL/cluster attrs dropped — matches upstream's own PDL gate) |
++| `cudaGridDependencySynchronize()` etc. (PDL) | missing below CUDA 11.8/12.3 | no-ops |
++| `__CUDA_ARCH_LIST__` | introduced in CUDA 11.5 | `350` fallback |
++| `__grid_constant__` | CUDA 12.0 | dropped (const stays) |
++| `cuda_fp8.h` / `__nv_fp8_e4m3` | header arrived in CUDA 11.8 | minimal saturating E4M3 type |
++| `std::numeric_limits<...>::infinity()/max()` in `__global__` | constexpr host function — nvcc 11.4 rejects it for sm_35 (no `--expt-relaxed-constexpr`) | translator rewrites to `INFINITY`/`FLT_MAX`/`DBL_MAX` (+ `<cfloat>`) |
++| raw `cp.async` PTX, `cluster.sync()`, `cuda::ptx::`, `arrive_tx` | sm_80/sm_90 hardware | **ERROR with explanation** — no safe translation exists; llama.cpp-style `CP_ASYNC_AVAILABLE` gating is detected and allowed |
++
++Usage:
++
++```bash
++# scan only (report what would need changing)
++python3 scripts/cuda13to11.py my_new_kernel.cu
++
++# apply the rewrites in place
++python3 scripts/cuda13to11.py --fix my_new_kernel.cu
++
++# run the embedded test corpus; --check also compiles the translated
++# snippets with nvcc for sm_35 and host-runs the FP8 conversion checks
++python3 scripts/cuda13to11.py --selftest --check --arch sm_35
++
++# rule table / background documentation
++python3 scripts/cuda13to11.py --list-rules
++python3 scripts/cuda13to11.py --doc drivers
++```
++
++The self-test is part of the CI workflow: the translated corpus must compile for sm_35 in the
++CUDA 11.4 container, and the E4M3 conversion is unit-tested on the host CPU (all 126 non-NaN
++encodings verified for encode→decode→encode idempotence, plus spot values: 0, ±1, 1.5,
++448, saturation at 512, the 2⁻⁹ denormal, RNE ties, NaN passthrough).
++
++Scope note: this is a practical, rule-based translator for the language/runtime surface that
++llama.cpp-style kernels use — not a full C++ re-architecting tool. Constructs it cannot
++translate safely (clusters, TMA, raw cp.async) are reported as hard errors with pointers to
++the gated-helper pattern instead of being silently broken.
+ 
+ ## Performance expectations (and how to tune)
+ 
+@@ -441,7 +587,8 @@ Tuning knobs, in order of impact:
+ 
+ `.github/workflows/kepler-cuda.yml` builds the Kepler configuration on every change touching
+ `ggml-cuda`, inside the official `nvidia/cuda:11.4.2-devel-ubuntu20.04` container (GCC 9 host,
+-CMake via pip). It asserts the configuration really produced `sm_35` and links `llama-cli`.
++CMake via pip). It asserts the configuration really produced `sm_35`, links `llama-app` and runs
++the cuda13to11 translator self-test (its translated corpus must also compile for sm_35).
+ No GPU is needed for this job — it is a compile/link smoke test. Runtime behavior on your
+ GT 710 is the thing GitHub runners cannot verify, so run the smoke test above after your first build.
+ 
+@@ -455,21 +602,30 @@ GT 710 is the thing GitHub runners cannot verify, so run the smoke test above af
+   MMQ engine needs CC 6.1 hardware. Every GGUF quant type loads and runs. "Kepler forks with
+   int4" were always using these same paths — current `main` + this patch series gives you the
+   identical capability while staying on upstream.
+-* **FlashAttention?** The FA kernels do compile for sm_35 in current main, but their numerical
+-  behavior on Kepler is untested, so the Kepler build ships with them disabled and
++* **FlashAttention?** The stock FA kernels compile for sm_35 in current main, but their numerical
++  behavior on Kepler is untested, so the stock Kepler build ships with them disabled and
+   `--kepler-preset` pins `-fa off`. The classic attention path is what you get — it is reliable
+-  and, at GT 710 speeds, not the bottleneck. Forcing `-fa on` in a Kepler build pushes the
+-  attention op to the CPU, which is almost never what you want.
++  and, at GT 710 speeds, not the bottleneck. Two exceptions: a `GGML_CUDA_KEPLER_KV_STREAM`
++  build provides the *Kepler-native* streaming FA kernels (patch 0005, selected on sm_35 for
++  the shapes they implement), and forcing `-fa on` in a stock Kepler build pushes the
++  attention op to the CPU — almost never what you want.
+ * **KV cache quantization?** K-side: yes — `--kv int8` (recommended) or `--kv int4`, no FA
+-  needed, ~23% / ~36% less KV memory. V-side: needs FlashAttention, so it is unavailable in
+-  Kepler builds (llama.cpp errors out, by design). The script handles this for you.
+-* **Can I use the TurboQuant KV cache (`turbo3`/`turbo4`)?** Not with upstream `main` — those
+-  types only exist in TheTom's fork ([llama-cpp-turboquant], [discussion #20969]) and vLLM's
+-  merged backend. Watch the discussion thread; when it lands upstream it will slot into
+-  `--kv` here. Until then `--kv int8` is the honest option.
++  needed, ~23% / ~36% less KV memory, with the TurboQuant randomized rotation applied
++  automatically. V-side: needs attention that accepts a quantized V — on Kepler that is
++  `--host-kv` on a `GGML_CUDA_KEPLER_KV_STREAM` build (the streaming kernels answer the FA
++  probe); without it llama.cpp errors out, by design. The script handles this for you.
++* **Can I use the TurboQuant KV cache (`turbo3`/`turbo4`)?** The 2.5-3.5-bit VQ codebook types
++  only exist in TheTom's fork ([llama-cpp-turboquant], [discussion #20969]) and vLLM's merged
++  backend. This repo ships the paper's *randomized rotation* (patch 0004, `--kv-rot`), which
++  improves every stock quantized cache type; watch the discussion thread for the codebook
++  types landing upstream.
+ * **Do Unsloth Dynamic (UD-*) GGUFs need a fork or newer llama.cpp?** No — they are standard
+   GGUFs with per-layer type mixes. Any current llama.cpp runs them, including this Kepler build.
+   Unsloth's docs list the full UD lineup ([unsloth docs]).
++* **Can a custom driver give me CUDA 13 on Kepler?** No — see "Custom drivers" above. nvdriver
++  (clean-room Rust, impressive) starts at Maxwell; NVIDIA's open kernel modules at Turing;
++  nouveau has no CUDA. PTX JIT is forward-only, so sm_35 needs nvcc ≤ 11.8 — which is why this
++  repo includes `cuda13to11.py` to bring CUDA 12/13 *source* down instead.
+ * **Which quant for a 4B model on 2 GB?** `UD-Q3_K_XL` or `Q3_K_M`-class in `hybrid` mode; if
+   you want more layers on the GPU, `UD-Q2_K_XL`. For 3B, `UD-Q4_K_XL` hybrid ≈ `Q4_K_M`.
+ * **TQ1_0/TQ2_0 for my Qwen/Llama model?** No — ternary formats are only for ternary-trained
+@@ -484,7 +640,7 @@ GT 710 is the thing GitHub runners cannot verify, so run the smoke test above af
+   targets but warns that a future release will drop them. Harmless.
+ * **The build wants to download a webui tarball from HuggingFace.** Current `main` fetches the
+   prebuilt chat-UI assets once during the build. On an offline box this fails gracefully
+-  ("building without an embedded UI") and `llama-cli` still builds; if you want the chat UI,
++  ("building without an embedded UI") and `llama-app` still builds; if you want the chat UI,
+   download the `dist.tar.gz` from a llama.cpp release and extract it to `ui/apps/chat/dist/`.
+ * **`nvidia-smi` shows 2.0 GB but the build says "no CUDA device"?** Check the driver is 470.xx and
+   that `nvidia-smi --query-gpu=compute_cap --format=csv` prints 3.5/3.7. A GT 710 in a headless
+@@ -503,8 +659,12 @@ GT 710 is the thing GitHub runners cannot verify, so run the smoke test above af
+ * [unsloth docs] and the [unsloth collection] — UD quant lineup.
+ * [TurboQuant paper (arXiv 2504.19874)], [The Kaitchup] and [Morph] — Google TurboQuant research
+   context; [vito974 docker guide] for TheTom's fork (`turbo2/3/4` cache types).
+-* [minimax blog] — SSD-backed KV cache for datacenter accelerators (context for the
+-  "KV cache on disk?" question).
++* [minimax blog], [MiniMax-AI/MFlashKV] and [MFlashKV paper (arXiv 2612.09588)] — the open-source
++  accelerator-driven NVMe KV engine this repo's `--host-kv` streaming kernels are modeled after.
++* [nvdriver], [NVIDIA open-gpu-kernel-modules] and [nouveau] — the custom-driver projects
++  checked for the "can a driver give Kepler CUDA 13?" question (answer: no; see the section above).
++* [Google TurboQuant blog] — "TurboQuant: Redefining AI Efficiency with Extreme Compression",
++  the authors' summary of the method.
+ * [babal35/llamacpp-kepler] — a community fork that restored Kepler for Tesla K80-class parts,
+   useful cross-check for K80-level throughput expectations (independent work; this repository is
+   based on upstream `main` only).
+@@ -529,6 +689,12 @@ MIT, same as llama.cpp.
+ [llama-cpp-turboquant]: https://github.com/TheTom/llama-cpp-turboquant
+ [AI Atlas on -fa]: https://ai.ozdemir.be/terms/flash-attention
+ [minimax blog]: https://www.minimax.io/blog/mflashkv-open
++[MiniMax-AI/MFlashKV]: https://github.com/MiniMax-AI/MFlashKV
++[MFlashKV paper (arXiv 2612.09588)]: https://arxiv.org/abs/2612.09588
++[nvdriver]: https://github.com/nvdriver/nvdriver
++[NVIDIA open-gpu-kernel-modules]: https://github.com/NVIDIA/open-gpu-kernel-modules
++[nouveau]: https://nouveau.freedesktop.org
++[Google TurboQuant blog]: https://research.google/blog/turboquant-redefining-ai-efficiency-with-extreme-compression
+ [StorageReview]: https://www.storagereview.com/news/minimax-mflashkv-open-source-kv-cache-nvme-ssd
+ [Tom's Hardware]: https://www.tomshardware.com/tech-industry/artificial-intelligence/chinese-ai-lab-open-sources-method-to-offload-ai-memory-bottleneck-from-hbm-to-ssds-minimaxs-mflashkv-allows-company-to-retain-performance-similar-to-hbm-at-176x-lower-cost
+ [TechRadar]: https://www.techradar.com/pro/ssd-backed-kv-matched-all-hbm-chinas-minimax-open-sources-the-flash-engine-behind-its-2-74-trillion-parameter-m4-but-the-speed-match-comes-with-an-hbm-caveat-in-tow
+diff --git a/kepler/build-linux-kepler.sh b/kepler/build-linux-kepler.sh
+index c949e40..e18c140 100755
+--- a/kepler/build-linux-kepler.sh
++++ b/kepler/build-linux-kepler.sh
+@@ -20,6 +20,10 @@
+ #   CUDA_ARCHS     CUDA architectures (default: 35 = SASS+PTX for compute_35)
+ #                  use "35;37" to also emit native SASS for sm_37 (Titan, K20, K80)
+ #   HOST_CC        explicit host compiler binary for nvcc (e.g. g++-10)
++#   KEPLER_KV_STREAM  build the MFlashKV-style streaming attention kernels so the
++#                  KV cache can live in host RAM (LLAMA_KV_HOST=1) with in-kernel
++#                  q8_0/q4_0 dequant. Default: ON (the kernels are small and are
++#                  never selected on non-Kepler GPUs)
+ #   EXTRA_CMAKE    extra -D arguments for CMake
+ #
+ set -euo pipefail
+@@ -27,6 +31,7 @@ set -euo pipefail
+ BUILD_DIR="${1:-build-kepler}"
+ CUDA_PATH="${CUDA_PATH:-/usr/local/cuda}"
+ CUDA_ARCHS="${CUDA_ARCHS:-35}"
++KEPLER_KV_STREAM="${KEPLER_KV_STREAM:-ON}"
+ EXTRA_CMAKE="${EXTRA_CMAKE:-}"
+ 
+ say() { printf 'build-linux-kepler.sh: %s\n' "$*" >&2; }
+@@ -83,6 +88,7 @@ cmake -B "${BUILD_DIR}" -G Ninja \
+     -DGGML_CUDA=ON \
+     -DGGML_CUDA_KEPLER=ON \
+     -DGGML_CUDA_KEPLER_ARCHS="${CUDA_ARCHS}" \
++    -DGGML_CUDA_KEPLER_KV_STREAM="${KEPLER_KV_STREAM}" \
+     -DCMAKE_CUDA_COMPILER="${NVCC}" \
+     -DCUDAToolkit_ROOT="${CUDA_PATH}" \
+     -DCMAKE_CUDA_HOST_COMPILER="${HOST_CC}" \
+@@ -90,7 +96,17 @@ cmake -B "${BUILD_DIR}" -G Ninja \
+ 
+ cmake --build "${BUILD_DIR}" -j"$(nproc)"
+ 
+-BIN="${BUILD_DIR}/bin/llama-cli"
++# the main executable is llama-app (older trees: llama-cli); in some trees the
++# llama-app target writes the binary as plain "llama"
++if [ -x "${BUILD_DIR}/bin/llama-app" ]; then
++    BIN="${BUILD_DIR}/bin/llama-app"
++elif [ -x "${BUILD_DIR}/bin/llama" ]; then
++    BIN="${BUILD_DIR}/bin/llama"
++else
++    BIN="${BUILD_DIR}/bin/llama-cli"
++fi
+ say "done. smoke test:"
+ say "  ${BIN} --list-devices"
+ say "  ${BIN} -m <model.gguf> --kepler-preset balanced -ngl all -p 'Hello Kepler' -n 64"
++say "  kepler/run-kepler.sh <model.gguf> auto --kv int8        # + TurboQuant rotation"
++say "  kepler/run-kepler.sh <model.gguf> auto --kv k8v4 --host-kv  # KV cache in host RAM"
+diff --git a/kepler/run-kepler.sh b/kepler/run-kepler.sh
+index 859d01a..22db859 100755
+--- a/kepler/run-kepler.sh
++++ b/kepler/run-kepler.sh
+@@ -7,7 +7,8 @@
+ # GGML_CUDA_KEPLER CUDA build.
+ #
+ # Usage:
+-#   ./run-kepler.sh <model.gguf> [mode] [--kv <preset>] [extra llama-cli args...]
++#   ./run-kepler.sh <model.gguf> [mode] [--kv <preset>] [--kv-rot <seed|0>]
++#                    [--host-kv] [extra llama-app args...]
+ #   ./run-kepler.sh --quants        # print the GGUF + KV cache format cheat sheet
+ #
+ # Modes (default: auto — picks by model file size):
+@@ -24,12 +25,27 @@
+ #   k8v4    K = q8_0, V = q4_0 ("K8V4")                -> -ctk q8_0 -ctv q4_0
+ #   k4v4    K = q4_0, V = q4_0                          -> -ctk q4_0 -ctv q4_0
+ #
+-#   Current llama.cpp refuses a quantized V cache without FlashAttention
+-#   (it errors out), and GGML_CUDA_KEPLER builds ship with FA disabled — so on
+-#   a Kepler card the k8v4/k4v4 presets apply the K side only (V stays f16)
+-#   and say why. The full flags are emitted when the GPU reports compute
+-#   capability >= 6.0 (e.g. you reused this script with a normal build) or
+-#   when KEPLER_KV_FORCE_V=1 is set in the environment.
++#   On a stock Kepler build the V side needs FlashAttention (disabled there), so
++#   k8v4/k4v4 apply their K side only. With --host-kv (see below) on a
++#   GGML_CUDA_KEPLER_KV_STREAM build the full K+V flags are emitted.
++#
++# TurboQuant rotation (--kv-rot <seed>, or KEPLER_KV_ROT; default: on for
++# quantized presets, seed 1):
++#   llama.cpp already rotates quantized K/V caches with a Walsh-Hadamard matrix
++#   (the rotation stage of TurboQuant, arXiv:2504.19874). This patch series adds
++#   the paper's randomization on top: LLAMA_KV_ROT_SIGNS=<seed> multiplies in a
++#   seeded +/-1 diagonal, making the transform a random rotation, which further
++#   evens out the coordinates before quantization. Orthogonal transform: exact
++#   attention scores are unchanged; only quantization noise improves. Use
++#   --kv-rot 0 to disable and get the plain upstream Hadamard rotation.
++#
++# Host-resident KV cache (--host-kv, or KEPLER_KV_HOST=1):
++#   MFlashKV-style (MiniMax, github.com/MiniMax-AI/MFlashKV): keep the KV cache
++#   in pinned host RAM instead of VRAM; the streaming attention kernels built by
++#   GGML_CUDA_KEPLER_KV_STREAM fetch it tile by tile over PCIe, dequantizing
++#   q8_0/q4_0 in-kernel. Frees the whole KV share of VRAM (e.g. ~224 MB for a 3B
++#   at 2048 ctx) and unlocks the full K8V4/K4V4 presets on Kepler. Requires a
++#   build with KEPLER_KV_STREAM=ON (the default of build-linux-kepler.sh).
+ #
+ set -euo pipefail
+ 
+@@ -46,7 +62,12 @@ GGUF weight formats (llama-quantize NAME / convert-hf-to-gguf --outtype NAME):
+   q1_0 q2_0                       1.125 / 2.25 bpw minimal 1/2-bit block formats
+   mxfp4 nvfp4 f8_e4m3             4.25 / 4.5 / 8 bpw MX / NVFP4 / FP8 (Blackwell/FP8-era formats)
+ KV cache types (-ctk / -ctv):     f32 f16 bf16 f8_e4m3 q8_0 q4_0 q4_1 iq4_nl q5_0 q5_1
+-  a quantized V cache additionally requires FlashAttention (disabled in Kepler builds)
++  a quantized V cache additionally requires FlashAttention:
++    on Kepler via --host-kv + a GGML_CUDA_KEPLER_KV_STREAM build (streaming kernels)
++    otherwise the presets apply the K side only
++TurboQuant rotation: LLAMA_KV_ROT_SIGNS=<seed> (this patch series, default seed 1
++  via --kv preset above) randomizes the Hadamard KV rotation before quantization
++  (arXiv:2504.19874) — orthogonal, no exact-math effect, less quantization noise
+ Unsloth Dynamic (UD-*) GGUFs are ordinary GGUFs built from the types above —
+ no special support needed; they run on any current llama.cpp build incl. Kepler.
+ QUANTS
+@@ -55,11 +76,13 @@ QUANTS
+ 
+ usage() {
+     cat >&2 <<'USAGE'
+-usage: run-kepler.sh <model.gguf> [mode] [--kv <preset>] [extra llama-cli args...]
++usage: run-kepler.sh <model.gguf> [mode] [--kv <preset>] [--kv-rot <seed|0>] [--host-kv] [extra llama-app args...]
+        run-kepler.sh --quants
+ 
+ modes:       auto (default) | tiny | small | medium | large | gen-max | prefill-max
+ kv presets:  f16 | int8 | int4 | k8v4 | k4v4     (or export KEPLER_KV=<preset>)
++kv-rot:      TurboQuant rotation seed (default 1 for quantized presets, 0 = off)
++host-kv:     keep the KV cache in host RAM (needs a KEPLER_KV_STREAM build)
+ extra args are passed to llama-cli verbatim, after the preset flags
+ USAGE
+     exit 1
+@@ -69,21 +92,34 @@ say() { printf 'run-kepler.sh: %s\n' "$*" >&2; }
+ 
+ if [ "${1:-}" = "--quants" ]; then quants; fi
+ 
+-CLI="${LLAMA_CLI:-./build-kepler/bin/llama-cli}"
++# current llama.cpp names the main binary llama-app; older trees called it llama-cli
++if [ -n "${LLAMA_CLI:-}" ]; then
++    CLI="${LLAMA_CLI}"
++else
++    for cand in ./build-kepler/bin/llama-app ./build-kepler/bin/llama ./build/bin/llama-app ./build/bin/llama ./build-kepler/bin/llama-cli ./build/bin/llama-cli; do
++        if [ -x "${cand}" ]; then CLI="${cand}"; break; fi
++    done
++    CLI="${CLI:-./build-kepler/bin/llama}"
++fi
+ MODEL="${1:-}"
+ [ -n "${MODEL}" ] || usage
+-[ -x "${CLI}" ]   || { say "llama-cli not found at ${CLI} (set LLAMA_CLI=<path>)"; exit 1; }
++[ -x "${CLI}" ]   || { say "llama binary not found at ${CLI} (set LLAMA_CLI=<path>)"; exit 1; }
+ [ -f "${MODEL}" ] || { say "model file '${MODEL}' not found"; exit 1; }
+ shift
+ 
+-# Pull "--kv <preset>" / "--kv=<preset>" out of the arguments; the rest pass through.
++# Pull the script-owned flags out of the arguments; the rest pass through.
+ KV="${KEPLER_KV:-f16}"
++KV_ROT="${KEPLER_KV_ROT:-}"
++HOST_KV="${KEPLER_KV_HOST:-0}"
+ PASS=()
+ while [ $# -gt 0 ]; do
+     case "$1" in
+-        --kv)   [ $# -ge 2 ] || usage; KV="$2"; shift 2 ;;
+-        --kv=*) KV="${1#--kv=}"; shift ;;
+-        *)      PASS+=("$1"); shift ;;
++        --kv)       [ $# -ge 2 ] || usage; KV="$2"; shift 2 ;;
++        --kv=*)     KV="${1#--kv=}"; shift ;;
++        --kv-rot)   [ $# -ge 2 ] || usage; KV_ROT="$2"; shift 2 ;;
++        --kv-rot=*) KV_ROT="${1#--kv-rot=}"; shift ;;
++        --host-kv)  HOST_KV=1; shift ;;
++        *)          PASS+=("$1"); shift ;;
+     esac
+ done
+ if [ "${#PASS[@]}" -gt 0 ]; then
+@@ -162,8 +198,9 @@ hybrid_ngl() {
+ 
+ # Build KV cache quantization flags (sets the KV_ARGS array) for the preset in
+ # ${KV}. Everything is composed from stock llama.cpp flags — no patched binary
+-# needed. On Kepler (cc < 6.0 / no FA in the build) only the K side may be
+-# quantized; the V side requires FlashAttention and errors without it.
++# needed. On a stock Kepler build (cc < 6.0, no FA) only the K side may be
++# quantized; the V side needs the streaming attention kernels of a
++# GGML_CUDA_KEPLER_KV_STREAM build, which --host-kv turns on.
+ kv_args() {
+     KV_ARGS=()
+     local cc fa_ok
+@@ -172,13 +209,14 @@ kv_args() {
+     if [ "${cc}" -ge 60 ] || [ "${KEPLER_KV_FORCE_V:-0}" = "1" ]; then
+         fa_ok=1
+     fi
++    if [ "${HOST_KV}" = "1" ]; then
++        fa_ok=1
++    fi
+     case "${KV}" in
+         f16|fp16|off)
+             say "KV cache: f16 (no quantization)"
+             ;;
+         int8|int|8|q8_0)
+-            # "INT8": q8_0 K cache is widely considered near-lossless and is
+-            # the recommended KV quantization on Kepler.
+             say "KV cache: INT8 preset -> K=q8_0 (V stays f16; K-side needs no FlashAttention)"
+             KV_ARGS=(-ctk q8_0)
+             ;;
+@@ -188,25 +226,36 @@ kv_args() {
+             ;;
+         k8v4)
+             if [ "${fa_ok}" = 1 ]; then
+-                say "KV cache: K8V4 -> K=q8_0 V=q4_0 with -fa on (FA-capable GPU reported)"
++                if [ "${HOST_KV}" = "1" ]; then
++                    say "KV cache: K8V4 -> K=q8_0 V=q4_0, attention via the host-KV streaming kernels"
++                else
++                    say "KV cache: K8V4 -> K=q8_0 V=q4_0 (-fa on: FA-capable GPU reported)"
++                fi
+                 KV_ARGS=(-ctk q8_0 -ctv q4_0 -fa on)
+             else
+                 say "KV cache: K8V4 requested, but a quantized V cache requires FlashAttention"
+-                say "          and GGML_CUDA_KEPLER builds ship with FA disabled (would error)."
++                say "          and stock GGML_CUDA_KEPLER builds ship with FA disabled."
+                 say "          Applied the K side only: K=q8_0, V=f16 -> ~23% KV memory saved"
+-                say "          (the full K8V4 combo would save ~59%). Set KEPLER_KV_FORCE_V=1"
+-                say "          to force the full flags on a FlashAttention-enabled build."
++                say "          (the full K8V4 combo would save ~59%). Rebuild with"
++                say "          KEPLER_KV_STREAM=ON and pass --host-kv to unlock the full preset"
++                say "          on Kepler, or set KEPLER_KV_FORCE_V=1 on an FA build."
+                 KV_ARGS=(-ctk q8_0)
+             fi
+             ;;
+         k4v4)
+             if [ "${fa_ok}" = 1 ]; then
+-                say "KV cache: K4V4 -> K=q4_0 V=q4_0 with -fa on (FA-capable GPU reported)"
++                if [ "${HOST_KV}" = "1" ]; then
++                    say "KV cache: K4V4 -> K=q4_0 V=q4_0, attention via the host-KV streaming kernels"
++                else
++                    say "KV cache: K4V4 -> K=q4_0 V=q4_0 (-fa on: FA-capable GPU reported)"
++                fi
+                 KV_ARGS=(-ctk q4_0 -ctv q4_0 -fa on)
+             else
+                 say "KV cache: K4V4 requested, but a quantized V cache requires FlashAttention"
+-                say "          and GGML_CUDA_KEPLER builds ship with FA disabled (would error)."
++                say "          and stock GGML_CUDA_KEPLER builds ship with FA disabled."
+                 say "          Applied the K side only: K=q4_0, V=f16 -> ~36% KV memory saved."
++                say "          Rebuild with KEPLER_KV_STREAM=ON and pass --host-kv for the"
++                say "          full preset on Kepler."
+                 KV_ARGS=(-ctk q4_0)
+             fi
+             ;;
+@@ -215,6 +264,31 @@ kv_args() {
+             usage
+             ;;
+     esac
++
++    # TurboQuant-style randomized rotation on top of the upstream Hadamard KV
++    # rotation (patch 0004): default seed 1 whenever the cache is quantized,
++    # 0 = keep the plain upstream Hadamard rotation.
++    case "${KV}" in
++        f16|fp16|off)
++            ;;
++        *)
++            KV_ROT="${KV_ROT:-1}"
++            if [ "${KV_ROT}" != "0" ]; then
++                export LLAMA_KV_ROT_SIGNS="${KV_ROT}"
++                say "TurboQuant rotation: LLAMA_KV_ROT_SIGNS=${KV_ROT} (randomized Hadamard; --kv-rot 0 disables)"
++            else
++                say "TurboQuant rotation: disabled (--kv-rot 0), plain Hadamard rotation stays"
++            fi
++            ;;
++    esac
++
++    # host-resident KV cache (patch 0005): requires a GGML_CUDA_KEPLER_KV_STREAM
++    # build; llama.cpp itself enables FlashAttention for the streaming kernels
++    if [ "${HOST_KV}" = "1" ]; then
++        export LLAMA_KV_HOST=1
++        say "KV cache: host-resident (LLAMA_KV_HOST=1) - streamed tile by tile by the"
++        say "          Kepler streaming attention kernels; requires KEPLER_KV_STREAM=ON at build time"
++    fi
+ }
+ 
+ case "${MODE}" in
+-- 
+2.47.3
+

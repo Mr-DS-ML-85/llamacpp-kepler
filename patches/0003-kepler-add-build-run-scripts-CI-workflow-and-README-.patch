@@ -1,7 +1,8 @@
-From a45a1582b30bc73cc48708756a64eec9e0c7ff89 Mon Sep 17 00:00:00 2001
+From ee3a418b94199d988bb8a6d9f73c286f0651dcf9 Mon Sep 17 00:00:00 2001
 From: Kepler Patch Builder <kepler-patch@example.invalid>
 Date: Sat, 12 Dec 2026 19:14:34 +0000
-Subject: [PATCH] kepler: add build/run scripts, CI workflow and README-KEPLER
+Subject: [PATCH 3/7] kepler: add build/run scripts, CI workflow and
+ README-KEPLER
 
 - kepler/build-linux-kepler.sh: one-switch CUDA 11.x + Kepler build that
   refuses CUDA 12+, picks a nvcc-compatible host compiler (GCC <= 10/11)

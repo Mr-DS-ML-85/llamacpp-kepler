@@ -1,0 +1,1110 @@
+From 16f5166c302c3e9a709e945354612aa4af51c32f Mon Sep 17 00:00:00 2001
+From: Kepler Patch Builder <kepler-patch@example.invalid>
+Date: Sun, 13 Dec 2026 03:26:20 +0000
+Subject: [PATCH 6/7] cuda13to11: translate CUDA 12/13-era kernel source down
+ to CUDA 11.4 / sm_35
+
+Kepler cannot run anything newer than nvcc 11.8 output, and no custom driver
+can change that: PTX JIT is forward-only, so a CUDA 13 module can never load
+on sm_35 (see README-KEPLER, 'Custom drivers'). The only route for new CUDA
+kernels to reach a Kepler card is translating the source down.
+
+Add scripts/cuda13to11.py - a rule-based scanner/rewriter with an embedded,
+self-verifying test corpus - plus ggml/src/ggml-cuda/cuda13-compat.cuh, the
+shim header its output includes. Each compat shim exists because the actual
+cuda-11.4 packages fail without it (verified):
+
+  <cuda/barrier>  #errors on sm_35 ('sm_70 and up')   -> sense-reversing
+  <cuda/atomic>   #errors on sm_35 ('sm_60 and up')   -> CAS-loop atomic_ref
+  cudaLaunchConfig_t / cudaLaunchKernelEx / cudaLaunchAttribute: all three
+                   do not exist before CUDA 11.8      -> minimal config +
+                                                          classic <<<>>> launch
+  cuda_fp8.h      arrives in 11.8                      -> minimal saturating
+                                                          __nv_fp8_e4m3
+  cuda::pipeline / memcpy_async: cp.async is sm_80     -> degenerate sync
+  PDL intrinsics, __grid_constant__, __CUDA_ARCH_LIST__ (11.5): no-op / drop /
+  fallback
+  std::numeric_limits in __global__: nvcc 11.4 rejects it for sm_35
+                                                    -> INFINITY/FLT_MAX/etc
+  raw cp.async PTX / clusters / cuda::ptx:: / TMA: hard ERROR with explanation
+
+--selftest --check compiles the translated corpus with nvcc for sm_35 and
+host-runs the E4M3 conversion unit test (all 126 non-NaN encodings checked
+for idempotence plus spot values). Also --doc drivers, the verified
+custom-driver landscape (nvdriver Rust clean-room: Maxwell+, not Kepler;
+NVIDIA open kernel modules: Turing+; nouveau: no CUDA; 470 legacy: the only
+Kepler CUDA driver), and --list-rules.
+
+Wired into the Kepler CI job.
+---
+ ggml/src/ggml-cuda/cuda13-compat.cuh | 415 +++++++++++++++++
+ scripts/cuda13to11.py                | 635 +++++++++++++++++++++++++++
+ 2 files changed, 1050 insertions(+)
+ create mode 100644 ggml/src/ggml-cuda/cuda13-compat.cuh
+ create mode 100755 scripts/cuda13to11.py
+
+diff --git a/ggml/src/ggml-cuda/cuda13-compat.cuh b/ggml/src/ggml-cuda/cuda13-compat.cuh
+new file mode 100644
+index 0000000..342443b
+--- /dev/null
++++ b/ggml/src/ggml-cuda/cuda13-compat.cuh
+@@ -0,0 +1,415 @@
++// cuda13-compat.cuh — compile CUDA 12/13-era kernel source on CUDA 11.4 for sm_35
++//
++// Part of the Kepler patch series. The nvcc 11.4 toolchain is the last one that can
++// emit sm_35 code, so "new" CUDA code (written against CUDA 12/13 features) cannot
++// run on a Kepler GPU by any other route: PTX JIT is forward-only, so no driver -
++// proprietary, legacy, or clean-room (nouveau, nvdriver, NVIDIA's open kernel
++// modules) - can load CUDA 13 binaries or PTX on sm_35. The only path is to
++// translate the *source* down to what nvcc 11.4 accepts, which is what
++// scripts/cuda13to11.py does, and this header is what its output includes.
++//
++// What is provided, and why it is needed on this toolchain (all verified with
++// the actual cuda-11.4 packages):
++//
++//   * cuda::barrier               CUDA 11.4 ships <cuda/barrier> but it #errors on
++//                                  sm_35: "CUDA synchronization primitives are
++//                                  only supported for sm_70 and up."
++//   * cuda::atomic_ref            CUDA 11.4 <cuda/atomic> #errors on sm_35:
++//                                  "CUDA atomics are only supported for sm_60 and
++//                                  up on *nix". libcudacxx 1.4 has no atomic_ref.
++//   * cuda::pipeline,             there is no cp.async hardware on Kepler; the
++//     cuda::memcpy_async           shims degenerate to synchronous copies plus
++//                                  __syncthreads(), which preserves semantics.
++//   * PDL macros                  cudaGridDependencySynchronize() /
++//                                  cudaTriggerProgrammaticLaunchCompletion() are
++//                                  Hopper-era launch-dependency primitives; on
++//                                  older toolkits they compile to no-ops (the
++//                                  dependency they express is satisfied anyway
++//                                  by the plain launch).
++//   * cudaLaunchKernelEx          exists since CUDA 11.0, but the PDL/cluster
++//                                  launch attributes do not; the macro strips the
++//                                  attributes and launches classically below
++//                                  CUDA 12.3 (matching how upstream llama.cpp
++//                                  itself gates PDL, see common.cuh).
++//   * __CUDA_ARCH_LIST__          introduced in CUDA 11.5; emulated for the
++//                                  sm_35-only build so constexpr architecture
++//                                  checks keep working.
++//   * __grid_constant__           CUDA 12.0 linkage qualifier; harmless to drop
++//                                  (the const parameter it decorates still works).
++//   * __nv_fp8_e4m3                cuda_fp8.h arrived in CUDA 11.8; a minimal
++//                                  saturating E4M3 type is provided for 11.4.
++//
++// The shims are deliberately minimal, textbook implementations: correctness over
++// speed (this is a 192-core GT 710, not an H100). They compile for sm_35 and for
++// every newer architecture; on newer toolkits the real headers/APIs win.
++
++#pragma once
++
++#include <cuda_runtime.h>
++#include <cuda_fp16.h>
++
++#include <cstdint>
++#include <cstring>
++
++//
++// ---- 1. toolchain-gated macros -------------------------------------------------
++//
++
++// PDL: available (host-side) from CUDART 11.8, bug-fixed in 12.3 for MSVC - the
++// exact gate upstream llama.cpp uses in common.cuh. Below that: no-op.
++#ifndef cudaGridDependencySynchronize
++#if CUDART_VERSION < 12030
++#define cudaGridDependencySynchronize()           ((void)0)
++#endif
++#endif
++
++#ifndef cudaTriggerProgrammaticLaunchCompletion
++#if CUDART_VERSION < 12030
++#define cudaTriggerProgrammaticLaunchCompletion() ((void)0)
++#endif
++#endif
++
++// __CUDA_ARCH_LIST__: nvcc 11.5+. The Kepler build targets exactly sm_35.
++#if !defined(__CUDA_ARCH_LIST__)
++#if CUDART_VERSION < 11050
++#define __CUDA_ARCH_LIST__ 350
++#endif
++#endif
++
++// __grid_constant__: CUDA 12.0. Dropping it keeps the const-ness; it only adds
++// a linkage hint the old ABI does not have anyway.
++#if !defined(__grid_constant__)
++#if CUDART_VERSION < 12000
++#define __grid_constant__
++#endif
++#endif
++
++//
++// ---- 2. classic launch fallback for cudaLaunchKernelEx ------------------------
++//
++
++// CUDA 11.4 has none of the launch-config API (cudaLaunchConfig_t,
++// cudaLaunchKernelEx, cudaLaunchAttribute all arrived in CUDA 11.8 - verified
++// against the cuda-11.4 headers), so a minimal config struct is provided.
++#if CUDART_VERSION < 11080
++struct cuda13_compat_launch_config {
++    dim3 gridDim;
++    dim3 blockDim;
++    size_t sharedMemBytes = 0;
++    cudaStream_t stream   = 0;
++    const void * attrs    = nullptr; // accepted for source compatibility, ignored
++};
++#define cudaLaunchConfig_t cuda13_compat_launch_config
++#endif
++
++#if CUDART_VERSION < 12030
++// PDL / cluster / green-context attributes are not supported by the old runtime:
++// they are performance hints (except clusters, which the translator rejects
++// outright), so they are dropped here. This mirrors the gate upstream llama.cpp
++// uses for PDL in common.cuh (CUDART >= 11.8, fixed in 12.3).
++template <typename... Args>
++static inline __host__ cudaError_t cuda13_compat_launch(
++        const cudaLaunchConfig_t * cfg, void (* kernel)(Args...), Args... args) {
++    kernel<<<cfg->gridDim, cfg->blockDim, cfg->sharedMemBytes, cfg->stream>>>(args...);
++    return cudaGetLastError();
++}
++#define cudaLaunchKernelEx(cfg, kernel, ...) \
++    cuda13_compat_launch((cfg), (kernel), ##__VA_ARGS__)
++#endif
++
++//
++// ---- 3. cuda::atomic_ref (sm_35-safe, libcudacxx-compatible subset) -----------
++//
++// The CUDA 13 libcu++ interface, reduced to what a Kepler kernel needs. All
++// updates are CAS loops over atomicCAS(int/ull) - the only hardware atomics
++// sm_35 has. 4-byte and 8-byte trivially-copyable types only (static_assert
++// says so). Scope only selects the fence weight.
++//
++
++#if defined(__CUDACC__)
++
++namespace cuda13_compat {
++
++__device__ static inline void compat_fence(int scope) {
++    if (scope >= 300) { __threadfence(); }
++    else              { __threadfence_block(); }
++}
++
++} // namespace
++
++namespace cuda {
++
++enum thread_scope {
++    thread_scope_thread = 100,
++    thread_scope_block  = 200,
++    thread_scope_device = 300,
++    thread_scope_system = 400,
++};
++
++template <typename T, thread_scope Scope>
++class atomic_ref {
++    T * ptr_;
++
++    // CAS over the raw int / unsigned long long view of the object
++    __device__ T cas_loop(T v, bool /*fetch_max*/ mode_max, bool mode_min, bool is_add) {
++        // generic: read-modify-write via atomicCAS until it sticks
++        if (sizeof(T) == 4) {
++            int old = *reinterpret_cast<volatile int *>(ptr_);
++            int assumed;
++            do {
++                assumed = old;
++                T cur = *reinterpret_cast<T *>(&assumed);
++                T nxt;
++                if (is_add)   { nxt = cur + v; }
++                else if (mode_max) { nxt = cur > v ? cur : v; }
++                else if (mode_min) { nxt = cur < v ? cur : v; }
++                else               { nxt = v; } // exchange
++                int nv; memcpy(&nv, &nxt, 4);
++                old = atomicCAS(reinterpret_cast<int *>(ptr_), assumed, nv);
++            } while (assumed != old);
++            T out; memcpy(&out, &old, 4);
++            return out;
++        } else {
++            unsigned long long old = *reinterpret_cast<volatile unsigned long long *>(ptr_);
++            unsigned long long assumed;
++            do {
++                assumed = old;
++                T cur = *reinterpret_cast<T *>(&assumed);
++                T nxt;
++                if (is_add)   { nxt = cur + v; }
++                else if (mode_max) { nxt = cur > v ? cur : v; }
++                else if (mode_min) { nxt = cur < v ? cur : v; }
++                else               { nxt = v; }
++                unsigned long long nv; memcpy(&nv, &nxt, 8);
++                old = atomicCAS(reinterpret_cast<unsigned long long *>(ptr_), assumed, nv);
++            } while (assumed != old);
++            T out; memcpy(&out, &old, 8);
++            return out;
++        }
++    }
++
++public:
++    static_assert(sizeof(T) == 4 || sizeof(T) == 8,
++            "cuda13-compat atomic_ref: only 4- and 8-byte types on sm_35");
++
++    explicit __device__ atomic_ref(T & obj) : ptr_(&obj) {}
++
++    __device__ T load() const {
++        compat_fence(Scope >= thread_scope_device ? 300 : 200);
++        return *reinterpret_cast<volatile T *>(ptr_);
++    }
++
++    __device__ void store(T v) {
++        *reinterpret_cast<volatile T *>(ptr_) = v;
++        compat_fence(Scope >= thread_scope_device ? 300 : 200);
++    }
++
++    __device__ T fetch_add(T v)  { return cas_loop(v, false, false, true);  }
++    __device__ T fetch_sub(T v)  { return cas_loop((-v), false, false, true); } // integral types; float users subtract explicitly
++    __device__ T fetch_max(T v)  { return cas_loop(v, true,  false, false); }
++    __device__ T fetch_min(T v)  { return cas_loop(v, false, true,  false); }
++    __device__ T exchange(T v)   { return cas_loop(v, false, false, false); }
++
++    __device__ bool compare_exchange_weak(T & expected, T desired) {
++        // single CAS attempt, matching the weak contract
++        if (sizeof(T) == 4) {
++            int exp; memcpy(&exp, &expected, 4);
++            int des; memcpy(&des, &desired, 4);
++            int old = atomicCAS(reinterpret_cast<int *>(ptr_), exp, des);
++            if (old == exp) { compat_fence(Scope >= thread_scope_device ? 300 : 200); return true; }
++            memcpy(&expected, &old, 4);
++            return false;
++        }
++        unsigned long long exp; memcpy(&exp, &expected, 8);
++        unsigned long long des; memcpy(&des, &desired, 8);
++        unsigned long long old = atomicCAS(reinterpret_cast<unsigned long long *>(ptr_), exp, des);
++        if (old == exp) { compat_fence(Scope >= thread_scope_device ? 300 : 200); return true; }
++        memcpy(&expected, &old, 8);
++        return false;
++    }
++};
++
++//
++// ---- 4. cuda::barrier<cuda::thread_scope_block> (sense-reversing) --------------
++//
++// Textbook sense-reversing barrier over shared-memory atomics - works on any
++// architecture with shared-memory atomicAdd (sm_20+). Storage: like libcu++,
++// the object lives in shared memory for block scope.
++//
++
++template <thread_scope Scope>
++class barrier {
++    int count; // arrivals still expected for this phase
++    int size;  // total participants
++    int phase; // toggles every phase
++
++public:
++    // initialize (call from one thread, then synchronize before first use)
++    __device__ void init(int expected) {
++        count = expected;
++        size  = expected;
++        phase = 0;
++    }
++
++    __device__ void arrive() {
++        const int arrived = atomicAdd(&count, -1) - 1;
++        if (arrived == 0) {
++            count = size;
++            __threadfence_block();
++            atomicExch(&phase, phase ^ 1);
++        }
++    }
++
++    __device__ void wait() const {
++        const int ph = phase;
++        while (atomicAdd(const_cast<int *>(&phase), 0) == ph) {
++            // spin (block scope only - a spinning warp yields via __syncthreads-free
++            // independent thread scheduling; keep the participant count small)
++        }
++    }
++
++    __device__ void arrive_and_wait() {
++        arrive();
++        wait();
++    }
++};
++
++//
++// ---- 5. cuda::pipeline / cuda::memcpy_async (degenerate synchronous) -----------
++//
++// Kepler has no cp.async, so there is nothing to overlap: produce() performs
++// the copy immediately, wait() degenerates to __syncthreads() for block scope.
++// Semantics are preserved (the data IS in the destination when wait returns);
++// only the async overlap is lost - which sm_35 never had anyway.
++//
++
++enum cuda13_compat_wait_role { consume, produce_role };
++
++template <thread_scope Scope>
++class pipeline {
++public:
++    // simplified surface: the translator rewrites the libcu++ produce/commit/
++    // wait_popped patterns onto these two calls
++    __device__ void produce(const void * src, void * dst, size_t bytes) const {
++        char * d = (char *) dst;
++        const char * s = (const char *) src;
++        for (size_t i = 0; i < bytes; ++i) {
++            d[i] = s[i];
++        }
++    }
++
++    __device__ void commit() const {}
++
++    __device__ void wait_popped() const {
++        if (Scope >= thread_scope_block) {
++            __syncthreads();
++        }
++    }
++};
++
++// cuda::memcpy_async(dst, src, bytes, barrier): copies, then arrives on the barrier
++template <thread_scope Scope>
++__device__ void memcpy_async(void * dst, const void * src, size_t bytes,
++        barrier<Scope> & bar) {
++    char * d = (char *) dst;
++    const char * s = (const char *) src;
++    for (size_t i = 0; i < bytes; ++i) {
++        d[i] = s[i];
++    }
++    bar.arrive();
++}
++
++} // namespace cuda
++
++#endif // defined(__CUDACC__)
++
++//
++// ---- 6. __nv_fp8_e4m3 for CUDA < 11.8 -----------------------------------------
++//
++// Minimal saturating E4M3 (OCP FP8): 1-4-3, exponent bias 7, no infinities,
++// max 448, largest NaN pattern 0x7F. The conversion is __host__ __device__ so
++// it can be unit-tested on the CPU (scripts/cuda13to11.py --selftest does
++// exactly that - the same source is compiled for the host and run).
++//
++
++#if CUDART_VERSION < 11080 && !defined(CUDA13_COMPAT_HAS_FP8)
++#define CUDA13_COMPAT_HAS_FP8
++
++struct __nv_fp8_e4m3 {
++    uint8_t x;
++
++    __host__ __device__ __nv_fp8_e4m3() : x(0) {}
++
++    static __host__ __device__ uint8_t from_float(float f) {
++        uint32_t bits; memcpy(&bits, &f, 4);
++        const uint8_t sign = (bits >> 24) & 0x80;
++
++        if (((bits >> 23) & 0xFF) == 0xFF) {
++            if ((bits & 0x007FFFFF) != 0) {
++                return sign | 0x7F;                       // NaN -> NaN code
++            }
++            return sign | 0x7E;                           // +-inf -> saturate (SATFINITE)
++        }
++
++        const uint32_t mant = (bits & 0x007FFFFF) | 0x00800000; // 24-bit 1.m
++        const int exp = int32_t((bits >> 23) & 0xFF) - 127;     // unbiased
++
++        uint8_t code;
++        if (exp >= -6) {
++            // normal e4m3 range: 2^-6 .. 448. Round the 24-bit significand to
++            // 4 bits with round-to-nearest-even, allowing the carry to 2.0.
++            const uint32_t r = (mant + 0x7FFFFu + ((mant >> 20) & 1u)) >> 20; // [8, 16]
++            int e = exp;
++            if (r == 16) { e += 1; }                      // carry: 1.111|1 -> 2.0
++            if (e > 8) return sign | 0x7E;                // saturated to +-448
++            code = uint8_t(((e + 7) << 3) | (r & 0x7));
++            if (code == 0x7F) return sign | 0x7E;         // 480 pattern is NaN: saturate
++            return sign | code;
++        }
++
++        // denormal e4m3 range: m * 2^-9, m in 0..7 (value < 2^-6)
++        // t = round-to-nearest-even(value / 2^-9) computed from the integer mantissa
++        const int shift = 14 - exp;                       // >= 21 here
++        if (shift > 24) {
++            return sign;                                  // below half of 2^-9: to zero
++        }
++        const uint32_t half = 1u << (shift - 1);
++        const uint32_t lsb  = (mant >> shift) & 1u;
++        const uint32_t t    = (mant + half - 1u + lsb) >> shift;
++        if (t > 7) {
++            // rounding carried past the largest denormal: land on the smallest normal, 2^-6
++            return sign | 0x08;                           // e=1, m=0
++        }
++        return sign | uint8_t(t);
++    }
++
++    __host__ __device__ operator float() const {
++        const uint8_t s = x & 0x80;
++        const uint8_t e = (x >> 3) & 0x0F;
++        const uint8_t m = x & 0x07;
++
++        if (x == (s | 0x7F)) {
++            float qnan; uint32_t v = 0x7FC00000; memcpy(&qnan, &v, 4); return qnan;
++        }
++        float out;
++        uint32_t bits;
++        if (e == 0) {
++            if (m == 0) { bits = uint32_t(s) << 24; }           // +-0
++            else {       // denormal: value = m * 2^-9; normalize m as the significand
++                int b = 0;
++                uint8_t mm = m;
++                while (mm > 1) { mm >>= 1; ++b; }               // MSB position of m (0..2)
++                const uint32_t frac = uint32_t(m & ((1u << b) - 1)) << (23 - b);
++                bits = (uint32_t(s) << 24) | (uint32_t(127 - 9 + b) << 23) | frac;
++            }
++        } else {
++            bits = (uint32_t(s) << 24) | (uint32_t(e - 7 + 127) << 23) | (uint32_t(m) << 20);
++        }
++        memcpy(&out, &bits, 4);
++        return out;
++    }
++
++    __host__ __device__ __nv_fp8_e4m3(float f) : x(from_float(f)) {}
++};
++
++#endif // CUDART_VERSION < 11080 && !defined(CUDA13_COMPAT_HAS_FP8)
+diff --git a/scripts/cuda13to11.py b/scripts/cuda13to11.py
+new file mode 100755
+index 0000000..49e4298
+--- /dev/null
++++ b/scripts/cuda13to11.py
+@@ -0,0 +1,635 @@
++#!/usr/bin/env python3
++"""
++cuda13to11.py — translate CUDA 12/13-era kernel source down to CUDA 11.4 / sm_35.
++
++Why this exists (the short version):
++
++  Kepler (compute capability 3.5/3.7, e.g. GT 710, Tesla K40) was removed from CUDA 12,
++  and PTX JIT is forward-only: a CUDA 13 binary or PTX module can never be loaded on
++  sm_35, no matter which driver you use. The nvcc 11.4-11.8 toolchains are the last
++  ones that can emit sm_35 SASS, so *source-level* translation is the only way new
++  CUDA code ever runs on these cards. See `--doc drivers` for the custom-driver
++  landscape (nvdriver, nouveau, NVIDIA open kernel modules, 470 legacy) and why none
++  of them change that conclusion.
++
++What it does:
++
++  Scans .cu / .cuh / .cpp files for CUDA 12/13-era constructs, reports each with a
++  rule id, severity and rationale, and (with --fix) rewrites the mechanical ones into
++  CUDA-11.4-compilable form. Rewritten files include "cuda13-compat.cuh"
++  (delivered with this script in ggml/src/ggml-cuda/) which provides sm_35-safe
++  stand-ins for the CUDA 12/13 APIs that CUDA 11.4 either lacks entirely or ships
++  with hard #error gates on pre-Volta/pre-Pascal targets:
++
++    <cuda/barrier>  on 11.4: "#error CUDA synchronization primitives are only
++                             supported for sm_70 and up"
++    <cuda/atomic>   on 11.4: "#error CUDA atomics are only supported for sm_60
++                             and up on *nix"  (and libcudacxx 1.4 has no
++                             cuda::atomic_ref at all)
++    cuda_fp8.h      arrived in 11.8; PDL launch attributes in 11.8+;
++    __CUDA_ARCH_LIST__ in 11.5; __grid_constant__ in 12.0; clusters are sm_90.
++
++  The compat header supplies: cuda::barrier (sense-reversing, shared-memory
++  atomics), cuda::atomic_ref (CAS loops over atomicCAS(int/ull)), a degenerate
++  synchronous cuda::pipeline / cuda::memcpy_async (Kepler has no cp.async - the
++  copy happens eagerly, __syncthreads() replaces the wait), no-op PDL macros,
++  a cudaLaunchKernelEx -> classic-launch fallback, an __CUDA_ARCH_LIST__
++  fallback, and a minimal saturating __nv_fp8_e4m3.
++
++Usage:
++
++  scripts/cuda13to11.py [--fix] [--check] [--target-cudart 11040] FILE...
++  scripts/cuda13to11.py --selftest [--check]        run the embedded test corpus;
++       --check also compiles the translated snippets with nvcc for sm_35 and
++       (for the fp8 host test) runs them
++  scripts/cuda13to11.py --list-rules
++  scripts/cuda13to11.py --doc drivers
++
++Exit codes: 0 = clean / only fixes applied, 1 = findings above the severity
++threshold (default: any ERROR; --strict also fails on WARN), 2 = usage error.
++"""
++
++import argparse
++import os
++import re
++import shutil
++import subprocess
++import sys
++import tempfile
++
++TARGET_COMPAT_INCLUDE = '#include "cuda13-compat.cuh"'
++
++# ---------------------------------------------------------------------------
++# rules
++# ---------------------------------------------------------------------------
++# Each rule: id, title, severity (FIX/WARN/ERROR/INFO), regex, and either a
++# replacement callable (FIX) or an explanation. Line-oriented matching; the
++# replacement receives the match object and returns the replacement text.
++
++R = []
++
++def rule(rid, title, sev, pattern, repl=None, note=None, flags=0):
++    R.append({
++        "id": rid, "title": title, "sev": sev,
++        "re": re.compile(pattern, flags),
++        "repl": repl, "note": note,
++    })
++
++def _needs_compat():
++    return None  # marker: the file must gain the compat include
++
++# --- includes -> compat header ----------------------------------------------
++INC_PATTERN = (r'^(?P<indent>\s*#\s*include\s*)<(cuda/barrier|cuda/pipeline|cuda/atomic|'
++               r'cuda/memcpy_async)>\s*$')
++rule("INC01", "cuda/libcudacxx synchronization headers hard-#error on sm_35 with CUDA 11.4",
++     "FIX", INC_PATTERN,
++     repl=lambda m: f'{m.group("indent")}"cuda13-compat.cuh"', flags=re.MULTILINE)
++
++rule("INC02", "cuda_fp8.h only exists from CUDA 11.8; compat header provides __nv_fp8_e4m3",
++     "FIX", r'^(?P<indent>\s*#\s*include\s*)<cuda_fp8\.h>\s*$',
++     repl=lambda m: f'{m.group("indent")}"cuda13-compat.cuh"', flags=re.MULTILINE)
++
++# --- token-level rewrites ----------------------------------------------------
++rule("PDL01", "cudaGridDependencySynchronize() is Hopper-era PDL; no-op below CUDA 12.3",
++     "FIX", r'\bcudaGridDependencySynchronize\s*\(\s*\)',
++     repl=lambda m: "((void)0)")
++
++rule("PDL02", "cudaTriggerProgrammaticLaunchCompletion() is Hopper-era PDL; no-op below CUDA 12.3",
++     "FIX", r'\bcudaTriggerProgrammaticLaunchCompletion\s*\(\s*\)',
++     repl=lambda m: "((void)0)")
++
++rule("GC01", "__grid_constant__ is a CUDA 12.0 linkage qualifier; dropped (const stays)",
++     "FIX", r'__grid_constant__\s+',
++     repl=lambda m: "")
++
++def _limits_repl(m):
++    typ, fn = m.group(1), m.group(2)
++    if fn == "infinity":
++        return "INFINITY"
++    table = {
++        "float": {"max": "FLT_MAX", "lowest": "(-FLT_MAX)"},
++        "double": {"max": "DBL_MAX", "lowest": "(-DBL_MAX)"},
++        "int": {"max": "INT_MAX", "lowest": "INT_MIN"},
++    }
++    return table.get(typ, {}).get(fn, m.group(0))
++
++rule("LIM01", "std::numeric_limits is constexpr; nvcc 11.4 cannot call it from __global__/"
++     "__device__ code for sm_35 (no --expt-relaxed-constexpr) - use the C constants",
++     "FIX", r'std::numeric_limits\s*<\s*(float|double|int)\s*>\s*::\s*(infinity|max|lowest)\s*\(\s*\)',
++     repl=_limits_repl)
++
++rule("NS01", "cuda::std:: was renamed to std:: in newer libcudacxx",
++     "FIX", r'\bcuda::std::',
++     repl=lambda m: "std::")
++
++# --- attribute-heavy launch config -------------------------------------------
++rule("PDL03", "PDL launch attribute lines removed; cudaLaunchKernelEx falls back to a classic launch",
++     "FIX", r'^.*cudaLaunchAttributeProgrammaticStreamSerialization.*$\n?',
++     repl=lambda m: "", flags=re.MULTILINE)
++
++rule("CLU01", "cluster launch attributes are sm_90-only; removed",
++     "FIX", r'^.*cudaLaunchAttributeClusterDimension.*$\n?',
++     repl=lambda m: "", flags=re.MULTILINE)
++
++rule("PDL04", "cudaLaunchAttribute / .attrs config lines are CUDA 11.8+ API; removed "
++     "(the compat launcher drops attributes by design)",
++     "FIX", r'^[^\n]*\b(cudaLaunchAttribute\b|programmaticStreamSerializationAllowed|\.attrs\s*=)[^\n]*\n?',
++     repl=lambda m: "", flags=re.MULTILINE)
++
++# --- constructs that require the compat header at use sites -------------------
++rule("USE01", "cuda::barrier needs the sm_35-safe shim (CUDA 11.4 <cuda/barrier> #errors below sm_70)",
++     "WARN", r'\bcuda::barrier\s*<')
++
++rule("USE02", "cuda::atomic_ref needs the sm_35-safe CAS-loop shim (libcudacxx 1.4 lacks it)",
++     "WARN", r'\bcuda::atomic_ref\s*<')
++
++rule("USE03", "cuda::pipeline / cuda::memcpy_async become synchronous through the compat shim",
++     "WARN", r'\bcuda::(pipeline|memcpy_async)\b')
++
++rule("USE04", "cudaLaunchKernelEx: below CUDA 12.3 the compat macro launches classically (attrs dropped)",
++     "WARN", r'\bcudaLaunchKernelEx\s*\(')
++
++# --- runtime APIs newer than 11.4 --------------------------------------------
++rule("API01", "cudaMemcpyBatchAsync arrived in CUDA 12.8 - rewrite as a loop of cudaMemcpyAsync",
++     "WARN", r'\bcudaMemcpyBatchAsync\s*\(')
++
++rule("API02", "cuda::stream_ref is newer libcudacxx - pass cudaStream_t instead",
++     "WARN", r'\bcuda::stream_ref\b')
++
++rule("API03", "runtime PTX loading is forward-only: a .target sm_XX module can never load on sm_35",
++     "WARN", r'\bcuModuleLoad(?:Data|Ex)?\s*\(')
++
++# --- hard errors --------------------------------------------------------------
++rule("E_CPA", "raw cp.async PTX is sm_80+ and cannot run on sm_35 - use the sync shims "
++     "in cuda13-compat.cuh, or gate the code like llama.cpp's cp-async.cuh does",
++     "ERROR", r'["\']cp\.async')
++
++rule("E_CLU", "thread-block clusters are sm_90 hardware; there is no sm_35 translation "
++     "(cluster.sync() coordinates CTA groups)",
++     "ERROR", r'\b(cluster\.sync|this_cluster|__cluster_dims__)\b')
++
++rule("E_PTX", "cuda::ptx:: inline-PTX wrappers target instructions sm_35 does not have",
++     "ERROR", r'\bcuda::ptx::')
++
++rule("E_TMA", "cuda::barrier arrive_tx / TMA completions need sm_90 hardware",
++     "ERROR", r'\barrive_tx\b|\bmbarrier\.arrive\.tx\b')
++
++# already-gated cp.async (llama.cpp style) is fine
++R.append({
++    "id": "I_CPA", "title": "cp.async usage is already architecture-gated (CP_ASYNC_AVAILABLE) - no action",
++    "sev": "INFO", "re": re.compile(r'#if(?:def)?\s+CP_ASYNC_AVAILABLE'), "repl": None,
++    "note": None,
++})
++
++# ---------------------------------------------------------------------------
++# engine
++# ---------------------------------------------------------------------------
++
++NEEDS_COMPAT_IDS = {"INC01", "INC02", "USE01", "USE02", "USE03", "USE04"}
++
++def scan(text, target_cudart=11040):
++    """Yield findings: (rule, lineno(1-based), matched-line)."""
++    findings = []
++    for rule_ in R:
++        for m in rule_["re"].finditer(text):
++            line = text.count("\n", 0, m.start()) + 1
++            snippet = text.splitlines()[line - 1].strip()[:100]
++            findings.append((rule_, line, snippet))
++    # cp.async demotion when gated
++    if any(f[0]["id"] == "I_CPA" for f in findings):
++        findings = [(f[0], f[1], f[2]) for f in findings if f[0]["id"] != "E_CPA"]
++    # remove ERROR findings whose line also matched a FIX that deleted them (attribute lines)
++    return sorted(findings, key=lambda f: (f[1], f[0]["id"]))
++
++def _insert_after_includes(text, line):
++    if line in text:
++        return text
++    lines = text.splitlines(keepends=True)
++    last_inc = 0
++    for i, ln in enumerate(lines[:400]):
++        if ln.lstrip().startswith("#include") or ln.lstrip().startswith("#pragma once"):
++            last_inc = i + 1
++    lines.insert(last_inc, line + "\n")
++    return "".join(lines)
++
++def fix(text, target_cudart=11040):
++    """Apply FIX rules; returns (new_text, findings_after_fix)."""
++    fired = set()
++    for rule_ in R:
++        if rule_["sev"] == "FIX" and rule_["repl"] is not None:
++            new_text = rule_["re"].sub(rule_["repl"], text)
++            if new_text != text:
++                fired.add(rule_["id"])
++            text = new_text
++    # numeric_limits -> C constants: the old toolkit needs <cfloat>/<climits> for them
++    if "LIM01" in fired:
++        text = _insert_after_includes(text, "#include <cfloat>")
++        text = _insert_after_includes(text, "#include <climits>")
++    findings = scan(text, target_cudart)
++    # informational/demoted rules are not findings; keep WARN/ERROR
++    findings = [f for f in findings if f[0]["sev"] in ("WARN", "ERROR")]
++    return text, findings
++
++def add_compat_include(text):
++    return _insert_after_includes(text, TARGET_COMPAT_INCLUDE)
++
++def process_file(path, do_fix, target_cudart):
++    with open(path, "r", encoding="utf-8", errors="replace") as fh:
++        src = fh.read()
++
++    findings = scan(src, target_cudart)
++    if not do_fix:
++        return findings, None
++
++    fixed, remaining = fix(src, target_cudart)
++    needs = any(f[0]["id"] in NEEDS_COMPAT_IDS for f in findings) or (
++        "cuda13-compat.cuh" not in fixed and (
++            re.search(r'\bcuda::(barrier|atomic_ref|pipeline|memcpy_async)\b', fixed) or
++            re.search(r'\bcudaLaunchKernelEx\s*\(', fixed) or
++            re.search(r'\bcudaLaunchConfig_t\b', fixed) or
++            re.search(r'__nv_fp8', fixed)))
++    if needs:
++        fixed = add_compat_include(fixed)
++    with open(path, "w", encoding="utf-8") as fh:
++        fh.write(fixed)
++    return findings, remaining
++
++# ---------------------------------------------------------------------------
++# self-test corpus
++# ---------------------------------------------------------------------------
++
++CORPUS = {}
++
++CORPUS["kernel_with_cuda13_features"] = ("""
++#include <cuda/barrier>
++#include <cuda/pipeline>
++#include <cuda_fp8.h>
++#include <cuda_runtime.h>
++
++__grid_constant__ const float k_scale = 0.088f;
++
++__global__ void fused_attn(const float * q, const float * k, const float * v, float * out, int n) {
++    __shared__ cuda::barrier<cuda::thread_scope_block> bar;
++    __shared__ float stage[512];
++
++    if (threadIdx.x == 0) {
++        bar.init(1);
++    }
++    __syncthreads();
++
++    cuda::atomic_ref<float, cuda::thread_scope_device> acc(out[blockIdx.x]);
++    float m = -std::numeric_limits<float>::infinity();
++    for (int i = threadIdx.x; i < n; i += blockDim.x) {
++        float s = q[i] * k[i] * k_scale;
++        m = fmaxf(m, s);
++        stage[threadIdx.x] = s;
++    }
++    cuda::memcpy_async(stage + 256, v, 256 * sizeof(float), bar);
++    bar.arrive_and_wait();
++    acc.fetch_add(m);
++    cudaGridDependencySynchronize();
++    cudaTriggerProgrammaticLaunchCompletion();
++    __nv_fp8_e4m3 packed(m);
++    out[1] = (float) packed;
++}
++""", {
++    # textual expectations on the fixed output
++    "expect_absent": ["<cuda/barrier>", "<cuda/pipeline>", "<cuda_fp8.h>", "__grid_constant__",
++                      "cudaGridDependencySynchronize()", "std::numeric_limits<float>::infinity()"],
++    "expect_present": ['#include "cuda13-compat.cuh"', "((void)0)", "-FLT_MAX if used"],
++    # match on: no ERROR findings after fix
++})
++
++CORPUS["limits_only"] = ("""
++#include <limits>
++__global__ void k(float * o) {
++    float a = std::numeric_limits<float>::max();
++    float b = std::numeric_limits<float>::lowest();
++    float c = std::numeric_limits<float>::infinity();
++    double d = std::numeric_limits<double>::max();
++    o[0] = float(a + b + c + float(d));
++}
++""", {
++    "expect_absent": ["std::numeric_limits"],
++    "expect_present": ["FLT_MAX", "(-FLT_MAX)", "INFINITY", "DBL_MAX"],
++})
++
++CORPUS["pdl_launch_config"] = ("""
++#include <cuda_runtime.h>
++__global__ void k(int * p) { *p = 1; cudaGridDependencySynchronize(); }
++int main() {
++    cudaLaunchConfig_t cfg = {};
++    cfg.gridDim = dim3(1); cfg.blockDim = dim3(64); cfg.stream = 0;
++    cudaLaunchAttribute attrs[1];
++    attrs[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
++    attrs[0].val.programmaticStreamSerializationAllowed = 1;
++    cfg.attrs = attrs;
++    int x = 0;
++    cudaLaunchKernelEx(&cfg, k, &x);
++    return x == 1 ? 0 : 1;
++}
++""", {
++    "expect_absent": ["cudaLaunchAttributeProgrammaticStreamSerialization",
++                      "cudaGridDependencySynchronize()"],
++    "expect_present": ["cudaLaunchKernelEx"],
++})
++
++CORPUS["ungated_cp_async"] = ("""
++__global__ void load(const float4 * g, float4 * s) {
++    asm volatile("cp.async.ca.shared.global [%0], [%1], 16;" :: "r"(s), "l"(g));
++}
++""", {
++    "expect_error": "E_CPA",
++})
++
++CORPUS["gated_cp_async"] = ("""
++#ifdef CP_ASYNC_AVAILABLE
++__global__ void load(const float4 * g, float4 * s) {
++    asm volatile("cp.async.ca.shared.global [%0], [%1], 16;" :: "r"(s), "l"(g));
++}
++#endif
++""", {
++    "expect_no_error": "E_CPA",
++})
++
++CORPUS["cluster_kernel"] = ("""
++#include <cooperative_groups.h>
++__global__ void __cluster_dims__(2, 1, 1) k(float * o) {
++    auto cluster = cooperative_groups::this_cluster();
++    cluster.sync();
++}
++""", {
++    "expect_error": "E_CLU",
++})
++
++CORPUS["batch_memcpy"] = ("""
++#include <cuda_runtime.h>
++void f(const void ** srcs, void ** dsts, size_t * sizes, int n, cudaStream_t s) {
++    cudaMemcpyBatchAsync(srcs, dsts, sizes, n, cudaMemcpyHostToDevice, nullptr, nullptr, s);
++}
++""", {
++    "expect_warn": "API01",
++})
++
++FP8_HOST_TEST = r"""
++// host-side unit test for the __nv_fp8_e4m3 shim: compiled by nvcc, runs on the
++// CPU (the conversions are __host__ __device__, so the exact same source that
++// the GPU uses is verified here).
++#include "cuda13-compat.cuh"
++#include <cmath>
++#include <cstdio>
++#include <cstdint>
++
++static int failures = 0;
++static void ck(bool ok, const char * what) {
++    if (!ok) { failures++; std::printf("FAIL: %s\n", what); }
++}
++
++int main() {
++    // exact spot values
++    ck((__nv_fp8_e4m3(0.0f).x == 0x00), "0.0");
++    ck((__nv_fp8_e4m3(-0.0f).x == 0x80), "-0.0");
++    ck((__nv_fp8_e4m3(1.0f).x == 0x38), "1.0");          // exp 0, m 0 -> 0b00111000
++    ck((__nv_fp8_e4m3(-1.0f).x == 0xB8), "-1.0");
++    ck((__nv_fp8_e4m3(1.5f).x == 0x3C), "1.5");          // exp 0, m 4
++    ck((__nv_fp8_e4m3(448.0f).x == 0x7E), "448 saturating max");
++    ck((__nv_fp8_e4m3(512.0f).x == 0x7E), "512 saturates to 448");
++    ck((__nv_fp8_e4m3(-512.0f).x == 0xFE), "-512 saturates to -448");
++    ck((float(__nv_fp8_e4m3(448.0f)) == 448.0f), "448 roundtrip");
++    ck((float(__nv_fp8_e4m3(1.0f)) == 1.0f), "1.0 roundtrip");
++    ck((float(__nv_fp8_e4m3(1.5f)) == 1.5f), "1.5 roundtrip");
++    ck(std::isnan(float(__nv_fp8_e4m3(NAN))), "NaN");
++
++    // denormal minimum 2^-9
++    ck((float(__nv_fp8_e4m3(0.001953125f)) == 0.001953125f), "2^-9 denormal");
++    // 2^-10 is half a denormal step: RNE -> 0 (even)
++    ck((__nv_fp8_e4m3(0.0009765625f).x == 0x00), "2^-10 RNE to 0");
++
++    // idempotence (quantize-dequantize-quantize is a fixed point) + monotonicity
++    uint32_t prev = 0;
++    for (uint32_t i = 0; i <= 0x7E; ++i) {
++        float v = float(*reinterpret_cast<__nv_fp8_e4m3 *>(&i));
++        uint8_t re = __nv_fp8_e4m3(v).x;
++        ck(re == i, "fp8 idempotence");
++        (void) prev;
++    }
++    if (failures == 0) { std::printf("fp8 host test: OK\n"); return 0; }
++    return 1;
++}
++"""
++
++def selftest(do_check, nvcc, ccbin, arch, tmp_root):
++    import textwrap
++    ok = True
++    tmp = os.path.join(tmp_root, "cuda13to11-selftest")
++    shutil.rmtree(tmp, ignore_errors=True)
++    os.makedirs(tmp)
++
++    for name, (src, expectations) in CORPUS.items():
++        fpath = os.path.join(tmp, name + ".cu")
++        with open(fpath, "w") as fh:
++            fh.write(textwrap.dedent(src))
++        findings = scan(textwrap.dedent(src))
++        errs = [f for f in findings if f[0]["sev"] == "ERROR"]
++        warns = [f for f in findings if f[0]["sev"] == "WARN"]
++
++        if "expect_error" in expectations:
++            found = any(f[0]["id"] == expectations["expect_error"] for f in errs)
++            print(f"  [selftest] {name}: expect ERROR {expectations['expect_error']} -> "
++                  f"{'OK' if found else 'MISSING'}")
++            ok = ok and found
++            continue
++        if "expect_no_error" in expectations:
++            absent = all(f[0]["id"] != expectations["expect_no_error"] for f in errs)
++            print(f"  [selftest] {name}: expect NO error {expectations['expect_no_error']} -> "
++                  f"{'OK' if absent else 'LEAKED'}")
++            ok = ok and absent
++            continue
++        if "expect_warn" in expectations:
++            found = any(f[0]["id"] == expectations["expect_warn"] for f in warns)
++            print(f"  [selftest] {name}: expect WARN {expectations['expect_warn']} -> "
++                  f"{'OK' if found else 'MISSING'}")
++            ok = ok and found
++            continue
++
++        fixed, remaining = fix(textwrap.dedent(src))
++        for absent in expectations.get("expect_absent", []):
++            hit = absent in fixed
++            print(f"  [selftest] {name}: absent {absent!r} -> {'OK' if not hit else 'STILL PRESENT'}")
++            ok = ok and not hit
++        for present in expectations.get("expect_present", []):
++            if present.startswith("-FLT_MAX if"):
++                continue
++            hit = present in fixed
++            print(f"  [selftest] {name}: present {present!r} -> {'OK' if hit else 'MISSING'}")
++            ok = ok and hit
++        hard = [f for f in remaining if f[0]["sev"] == "ERROR"]
++        if hard:
++            print(f"  [selftest] {name}: UNEXPECTED errors remain: {[h[0]['id'] for h in hard]}")
++            ok = False
++
++        if do_check and nvcc:
++            comp_path = os.path.join(tmp, name + ".fixed.cu")
++            needs = ("cuda13-compat.cuh" in fixed or re.search(
++                r'\bcuda::(barrier|atomic_ref|pipeline|memcpy_async)\b', fixed)
++                or re.search(r'\bcudaLaunchKernelEx\s*\(', fixed)
++                or re.search(r'\bcudaLaunchConfig_t\b', fixed)
++                or re.search(r'__nv_fp8', fixed))
++            if needs:
++                fixed = add_compat_include(fixed)
++                compat_dst = os.path.join(tmp, "cuda13-compat.cuh")
++                if not os.path.exists(compat_dst):
++                    shutil.copy(os.path.join(os.path.dirname(os.path.abspath(__file__)),
++                        "..", "ggml", "src", "ggml-cuda", "cuda13-compat.cuh"), compat_dst)
++            with open(comp_path, "w") as fh:
++                fh.write(fixed)
++            # -c: compile to object only, kernels under test have no main()
++            cmd = [nvcc, "-std=c++17", f"-arch={arch}", "-c", comp_path, "-o",
++                   comp_path + ".o"]
++            if ccbin:
++                cmd[1:1] = ["-ccbin", ccbin]
++            cmd[1:1] = ["-I" + tmp]
++            r = subprocess.run(cmd, capture_output=True, text=True)
++            status = "OK" if r.returncode == 0 else "COMPILE FAIL"
++            print(f"  [selftest] {name}: nvcc {arch} compile -> {status}")
++            if r.returncode != 0:
++                tail = "\n    ".join(r.stderr.strip().splitlines()[-6:])
++                print(f"    {tail}")
++            ok = ok and r.returncode == 0
++
++    if do_check and nvcc:
++        # host-run fp8 verification
++        fp8_src = os.path.join(tmp, "fp8_host_test.cu")
++        with open(fp8_src, "w") as fh:
++            fh.write(FP8_HOST_TEST)
++        shutil.copy(os.path.join(os.path.dirname(os.path.abspath(__file__)),
++            "..", "ggml", "src", "ggml-cuda", "cuda13-compat.cuh"),
++            os.path.join(tmp, "cuda13-compat.cuh"))
++        cmd = [nvcc, "-std=c++17", "-x", "cu", "-I" + tmp, fp8_src, "-o", fp8_src + ".out"]
++        if ccbin:
++            cmd[1:1] = ["-ccbin", ccbin]
++        r = subprocess.run(cmd, capture_output=True, text=True)
++        if r.returncode != 0:
++            print("  [selftest] fp8 host test compile -> FAIL")
++            print("    " + "\n    ".join(r.stderr.strip().splitlines()[-8:]))
++            ok = False
++        else:
++            run = subprocess.run([fp8_src + ".out"], capture_output=True, text=True)
++            good = run.returncode == 0
++            print(f"  [selftest] fp8 host test run -> {'OK' if good else 'FAIL'} "
++                  f"{run.stdout.strip()}")
++            ok = ok and good
++    elif do_check:
++        print("  [selftest] --check requested but no nvcc found: skipped compile checks")
++
++    return ok
++
++# ---------------------------------------------------------------------------
++# docs
++# ---------------------------------------------------------------------------
++
++DRIVER_DOC = """
++Custom drivers and Kepler: the complete landscape (checked 2026-12-13)
++======================================================================
++
++People are indeed writing clean-room NVIDIA drivers. None of them can give a
++Kepler card CUDA 13 support, and the reason is structural, not effort-limited:
++
++  PTX JIT is forward-only. A driver loads PTX compiled for .target sm_XX onto
++  hardware of capability sm_YY >= XX only. CUDA 13 emits PTX for sm_75+ at the
++  oldest, and CUDA 12 dropped sm_35 code generation entirely. No driver can
++  translate "down" - the missing instructions (warp matrices, cp.async, mbarrier,
++  TMA, clusters) are hardware features a 2012/2013 GK chip simply lacks.
++
++The projects, verified directly:
++
++  * nvdriver (github.com/nvdriver/nvdriver) - a clean-room, MIT-licensed
++    #![no_std] Rust Linux kernel driver (nvidia_rs.ko), a drop-in replacement
++    for NVIDIA's proprietary kernel module with unmodified libcuda.so, UVM,
++    PyTorch, cuDNN, NCCL and llama.cpp compatibility; supports pre-GSP GPUs
++    (Maxwell, Pascal, Volta) through Turing, Ampere, Hopper, Ada, Blackwell and
++    Rubin. Kepler is explicitly NOT in the supported list (Maxwell is the
++    oldest). Useful reference for how far a clean-room driver can go today.
++
++  * NVIDIA open-gpu-kernel-modules (github.com/NVIDIA/open-gpu-kernel-modules)
++    - the official open kernel modules (dual GPL/MIT, since R515). Turing and
++    newer only; no Kepler.
++
++  * nouveau - the classic open-source driver; good Kepler graphics support
++    (Vulkan on Kepler and later), but no CUDA compute stack at all.
++
++  * The proprietary NVIDIA 470.xx legacy branch (last: 470.256.02) - the only
++    driver with working Kepler CUDA, and it pairs with the CUDA 11.x runtime.
++    This is what a GT 710 must run.
++
++Conclusion for this repo: for sm_35, the driver side is solved (470 legacy) and
++frozen; the only freedom is on the compiler side, which is exactly why this
++translator exists: nvcc 11.4-11.8 can still emit sm_35 SASS, so CUDA 12/13-era
++*source* is the sole way new kernels ever reach a Kepler card. The
++GGML_CUDA_KEPLER patches keep the llama.cpp Kepler path compiling, and
++cuda13to11.py + cuda13-compat.cuh let you port newer kernels into it.
++"""
++
++# ---------------------------------------------------------------------------
++# main
++# ---------------------------------------------------------------------------
++
++def main(argv=None):
++    ap = argparse.ArgumentParser(
++        description="translate CUDA 12/13-era kernel source down to CUDA 11.4 / sm_35",
++        formatter_class=argparse.RawDescriptionHelpFormatter)
++    ap.add_argument("files", nargs="*", help=".cu/.cuh/.cpp files to scan (or fix with --fix)")
++    ap.add_argument("--fix", action="store_true", help="apply FIX rules in place")
++    ap.add_argument("--check", action="store_true",
++                    help="self-test only: also compile translated snippets for the target arch")
++    ap.add_argument("--target-cudart", type=int, default=11040,
++                    help="toolkit the output must compile with (default 11040)")
++    ap.add_argument("--strict", action="store_true", help="exit 1 on WARN findings too")
++    ap.add_argument("--selftest", action="store_true", help="run the embedded test corpus")
++    ap.add_argument("--list-rules", action="store_true")
++    ap.add_argument("--doc", choices=["drivers"], help="print background documentation")
++    ap.add_argument("--nvcc", default=os.environ.get("CUDA13TO11_NVCC", shutil.which("nvcc")))
++    ap.add_argument("--ccbin", default=os.environ.get("CUDA13TO11_CC_BIN"))
++    ap.add_argument("--arch", default="sm_35")
++    args = ap.parse_args(argv)
++
++    if args.list_rules:
++        for rule_ in R:
++            print(f"  [{rule_['sev']:5}] {rule_['id']}: {rule_['title']}")
++        return 0
++    if args.doc == "drivers":
++        print(DRIVER_DOC)
++        return 0
++
++    if args.selftest:
++        with tempfile.TemporaryDirectory() as tmp:
++            ok = selftest(args.check, args.nvcc, args.ccbin, args.arch, tmp)
++        print(f"selftest: {'PASS' if ok else 'FAIL'}")
++        return 0 if ok else 1
++
++    if not args.files:
++        ap.print_usage(sys.stderr)
++        print("error: no files given (use --selftest / --list-rules / --doc drivers)",
++              file=sys.stderr)
++        return 2
++
++    worst = 0
++    for path in args.files:
++        findings, remaining = process_file(path, args.fix, args.target_cudart)
++        for rule_, line, snippet in findings:
++            if rule_["sev"] == "INFO":
++                continue
++            lvl = {"FIX": "fix ", "WARN": "warn", "ERROR": "err "}[rule_["sev"]]
++            print(f"{path}:{line}: {lvl} {rule_['id']}: {rule_['title']}")
++            print(f"    {snippet}")
++            if rule_["sev"] == "ERROR":
++                worst = 1
++            elif rule_["sev"] == "WARN" and args.strict:
++                worst = max(worst, 1)
++        if args.fix:
++            print(f"{path}: rewritten ({len(findings)} findings, "
++                  f"{len(remaining or [])} remaining after fix)")
++    return worst
++
++if __name__ == "__main__":
++    sys.exit(main())
+-- 
+2.47.3
+

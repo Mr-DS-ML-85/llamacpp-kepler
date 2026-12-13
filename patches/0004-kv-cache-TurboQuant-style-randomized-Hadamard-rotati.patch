@@ -1,0 +1,507 @@
+From 00ecbeaa293802fd826d0079d848f23365d1a749 Mon Sep 17 00:00:00 2001
+From: Kepler Patch Builder <kepler-patch@example.invalid>
+Date: Sun, 13 Dec 2026 02:40:12 +0000
+Subject: [PATCH 4/7] kv-cache: TurboQuant-style randomized Hadamard rotation
+ (LLAMA_KV_ROT_SIGNS)
+
+Upstream rotates the K/V caches with a plain Walsh-Hadamard matrix when the
+cache type is quantized (the rotation stage of TurboQuant, arXiv:2504.19874).
+The paper's construction uses a random rotation; the standard randomized
+Hadamard is R = D*H with a seeded +/-1 sign diagonal D.
+
+Add the sign diagonal as an opt-in (LLAMA_KV_ROT_SIGNS=<seed>): the Hadamard
+matrix stays a plain Walsh-Hadamard so the FWHT fast paths
+(GGML_HINT_SRC0_IS_HADAMARD, which do not read the matrix data) remain valid;
+D is applied as elementwise muls around the Hadamard op:
+
+  forward: R*x    = D*(H*x)  (rotate K/V on write, rotate Q to match)
+  inverse: R^-1*x = H*(D*x)  (un-rotate the attention output)
+
+R is orthogonal so the attention result is unchanged in exact arithmetic -
+only the quantization noise of the cached K/V improves.
+
+The diagonal is created only for quantization-driven rotations (not for the
+lightning-indexer/lid model-format path, and not for indexer caches), and is
+ignored with a warning on lid models (incl. DeepSeek V4.1), where the
+Hadamard rotation is part of the model format.
+
+Co-Authored-By: research summary of TurboQuant, arXiv:2504.19874 (Zandieh et al., Google Research)
+---
+ src/llama-graph.cpp    |  42 ++++++++++++-----
+ src/llama-graph.h      |  17 ++++++-
+ src/llama-impl.h       |  23 ++++++++++
+ src/llama-kv-cache.cpp | 101 ++++++++++++++++++++++++++++++++++++++---
+ src/llama-kv-cache.h   |  25 ++++++++++
+ 5 files changed, 190 insertions(+), 18 deletions(-)
+
+diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
+index 89b34c2..e55e86e 100644
+--- a/src/llama-graph.cpp
++++ b/src/llama-graph.cpp
+@@ -3480,6 +3480,9 @@ static std::unique_ptr<llm_graph_input_attn_kv> build_attn_inp_kv_impl(
+     inp->self_k_rot = mctx_cur->get_k_rot();
+     inp->self_v_rot = mctx_cur->get_v_rot();
+ 
++    inp->self_k_sig = mctx_cur->get_k_sig();
++    inp->self_v_sig = mctx_cur->get_v_sig();
++
+     return inp;
+ }
+ 
+@@ -3525,12 +3528,12 @@ ggml_tensor * llm_graph_context::build_attn(
+     GGML_ASSERT(v_mla == nullptr);
+ 
+     if (inp->self_k_rot[il]) {
+-        q_cur = llama_mul_mat_hadamard(ctx0, q_cur, inp->self_k_rot[il]);
+-        k_cur = llama_mul_mat_hadamard(ctx0, k_cur, inp->self_k_rot[il]);
++        q_cur = llama_kv_rot_fwd(ctx0, q_cur, inp->self_k_rot[il], inp->self_k_sig[il]);
++        k_cur = llama_kv_rot_fwd(ctx0, k_cur, inp->self_k_rot[il], inp->self_k_sig[il]);
+     }
+ 
+     if (inp->self_v_rot[il]) {
+-        v_cur = llama_mul_mat_hadamard(ctx0, v_cur, inp->self_v_rot[il]);
++        v_cur = llama_kv_rot_fwd(ctx0, v_cur, inp->self_v_rot[il], inp->self_v_sig[il]);
+     }
+ 
+     const auto * mctx_cur = inp->mctx;
+@@ -3574,7 +3577,7 @@ ggml_tensor * llm_graph_context::build_attn(
+     cb(cur, "kqv_out", il);
+ 
+     if (inp->self_v_rot[il]) {
+-        cur = llama_mul_mat_hadamard(ctx0, cur, inp->self_v_rot[il]);
++        cur = llama_kv_rot_inv(ctx0, cur, inp->self_v_rot[il], inp->self_v_sig[il]);
+     }
+ 
+     if (wo) {
+@@ -3806,15 +3809,18 @@ static ggml_tensor * build_attn_iswa_impl(
+     auto * k_rot = is_swa ? inp->self_k_rot_swa[il] : inp->self_k_rot[il];
+     auto * v_rot = is_swa ? inp->self_v_rot_swa[il] : inp->self_v_rot[il];
+ 
++    auto * k_sig = is_swa ? (inp->self_k_sig_swa.empty() ? nullptr : inp->self_k_sig_swa[il]) : inp->self_k_sig[il];
++    auto * v_sig = is_swa ? (inp->self_v_sig_swa.empty() ? nullptr : inp->self_v_sig_swa[il]) : inp->self_v_sig[il];
++
+     if (k_rot) {
+-        q_cur = llama_mul_mat_hadamard(ctx0, q_cur, k_rot);
++        q_cur = llama_kv_rot_fwd(ctx0, q_cur, k_rot, k_sig);
+         if (k_cur) {
+-            k_cur = llama_mul_mat_hadamard(ctx0, k_cur, k_rot);
++            k_cur = llama_kv_rot_fwd(ctx0, k_cur, k_rot, k_sig);
+         }
+     }
+     if (v_rot) {
+         if (v_cur) {
+-            v_cur = llama_mul_mat_hadamard(ctx0, v_cur, v_rot);
++            v_cur = llama_kv_rot_fwd(ctx0, v_cur, v_rot, v_sig);
+         }
+     }
+ 
+@@ -3865,7 +3871,7 @@ static ggml_tensor * build_attn_iswa_impl(
+     gctx.cb(cur, "kqv_out", il);
+ 
+     if (v_rot) {
+-        cur = llama_mul_mat_hadamard(ctx0, cur, v_rot);
++        cur = llama_kv_rot_inv(ctx0, cur, v_rot, v_sig);
+     }
+ 
+     if (wo) {
+@@ -3918,11 +3924,12 @@ ggml_tensor * llm_graph_context::build_attn(
+     const bool is_swa = hparams.is_swa(il);
+ 
+     auto * k_rot = is_swa ? inp->self_k_rot_swa[il] : inp->self_k_rot[il];
++    auto * k_sig = is_swa ? (inp->self_k_sig_swa.empty() ? nullptr : inp->self_k_sig_swa[il]) : inp->self_k_sig[il];
+ 
+     if (k_rot) {
+-        q_cur = llama_mul_mat_hadamard(ctx0, q_cur, k_rot);
++        q_cur = llama_kv_rot_fwd(ctx0, q_cur, k_rot, k_sig);
+         if (k_cur) {
+-            k_cur = llama_mul_mat_hadamard(ctx0, k_cur, k_rot);
++            k_cur = llama_kv_rot_fwd(ctx0, k_cur, k_rot, k_sig);
+         }
+     }
+ 
+@@ -3956,7 +3963,7 @@ ggml_tensor * llm_graph_context::build_attn(
+     cb(cur, "kqv_out", il);
+ 
+     if (k_rot) {
+-        cur = llama_mul_mat_hadamard(ctx0, cur, k_rot);
++        cur = llama_kv_rot_inv(ctx0, cur, k_rot, k_sig);
+     }
+ 
+     if (wo) {
+@@ -4098,6 +4105,9 @@ llm_graph_input_attn_kv_msa * llm_graph_context::build_attn_inp_kv_msa(bool msa_
+     inp->self_k_rot = mctx_base->get_k_rot();
+     inp->self_v_rot = mctx_base->get_v_rot();
+ 
++    inp->self_k_sig = mctx_base->get_k_sig();
++    inp->self_v_sig = mctx_base->get_v_sig();
++
+     if (msa_enabled) {
+         inp->self_k_idxs_idx = mctx_idx->build_input_k_idxs(ctx0, ubatch);
+     }
+@@ -4135,6 +4145,12 @@ llm_graph_input_attn_kv_iswa * llm_graph_context::build_attn_inp_kv_iswa() const
+     inp->self_k_rot_swa = mctx_cur->get_swa()->get_k_rot();
+     inp->self_v_rot_swa = mctx_cur->get_swa()->get_v_rot();
+ 
++    inp->self_k_sig = mctx_cur->get_base()->get_k_sig();
++    inp->self_v_sig = mctx_cur->get_base()->get_v_sig();
++
++    inp->self_k_sig_swa = mctx_cur->get_swa()->get_k_sig();
++    inp->self_v_sig_swa = mctx_cur->get_swa()->get_v_sig();
++
+     return (llm_graph_input_attn_kv_iswa *) res->add_input(std::move(inp));
+ }
+ 
+@@ -4161,6 +4177,10 @@ llm_graph_input_attn_k_iswa * llm_graph_context::build_attn_inp_k_iswa() const {
+ 
+     inp->self_k_rot_swa = mctx_cur->get_swa()->get_k_rot();
+ 
++    inp->self_k_sig = mctx_cur->get_base()->get_k_sig();
++
++    inp->self_k_sig_swa = mctx_cur->get_swa()->get_k_sig();
++
+     return (llm_graph_input_attn_k_iswa *) res->add_input(std::move(inp));
+ }
+ 
+diff --git a/src/llama-graph.h b/src/llama-graph.h
+index 1b25759..e704f12 100644
+--- a/src/llama-graph.h
++++ b/src/llama-graph.h
+@@ -431,10 +431,14 @@ public:
+ 
+     llm_attn_mask self_attn_mask;
+ 
+-    // note: assumes v_rot^2 == I
++    // note: assumes v_rot^2 == I (with a sign diagonal: (D*H)^-1 == H*D, see llama_kv_rot_inv)
+     std::vector<ggml_tensor *> self_k_rot;
+     std::vector<ggml_tensor *> self_v_rot;
+ 
++    // TurboQuant-style random sign diagonals for the rotation above (nullptr = plain Hadamard)
++    std::vector<ggml_tensor *> self_k_sig;
++    std::vector<ggml_tensor *> self_v_sig;
++
+     // note: these have to be copies because in order to be able to reuse a graph, its inputs
+     //       need to carry these parameters with them. otherwise, they can point to freed
+     //       llm_graph_params from a previous batch, causing stack-use-after-return
+@@ -594,6 +598,13 @@ public:
+     std::vector<ggml_tensor *> self_k_rot_swa;
+     std::vector<ggml_tensor *> self_v_rot_swa;
+ 
++    // TurboQuant-style random sign diagonals (nullptr = plain Hadamard)
++    std::vector<ggml_tensor *> self_k_sig;
++    std::vector<ggml_tensor *> self_v_sig;
++
++    std::vector<ggml_tensor *> self_k_sig_swa;
++    std::vector<ggml_tensor *> self_v_sig_swa;
++
+     const llama_hparams hparams;
+     const llama_cparams cparams;
+ 
+@@ -628,6 +639,10 @@ public:
+     std::vector<ggml_tensor *> self_k_rot;
+     std::vector<ggml_tensor *> self_k_rot_swa;
+ 
++    // TurboQuant-style random sign diagonals (nullptr = plain Hadamard)
++    std::vector<ggml_tensor *> self_k_sig;
++    std::vector<ggml_tensor *> self_k_sig_swa;
++
+     const llama_hparams hparams;
+     const llama_cparams cparams;
+ 
+diff --git a/src/llama-impl.h b/src/llama-impl.h
+index 927657b..b531c59 100644
+--- a/src/llama-impl.h
++++ b/src/llama-impl.h
+@@ -74,6 +74,29 @@ static inline ggml_tensor * llama_mul_mat_hadamard(
+     return res;
+ }
+ 
++// TurboQuant-style randomized KV rotation (arXiv:2504.19874): the per-vector transform
++// is R = D*H, where H is the per-layer Walsh-Hadamard matrix above and D is a seeded
++// random +/-1 diagonal. H must stay a plain Hadamard matrix because the backends'
++// FWHT fast paths (GGML_HINT_SRC0_IS_HADAMARD) do not read the matrix data, so D is
++// applied as separate elementwise multiplications around the Hadamard op.
++//
++//   forward:   R*x    = D*(H*x)  - rotate K/V before writing them into the quantized
++//                                 cache, and rotate Q to match the rotated K
++//   inverse:   R^-1*x = H*(D*x)  - un-rotate the attention output (sum_i softmax_i * (R*v_i) == R*out)
++//
++// R is orthogonal, so (R*q)*(R*k) == q*k and the attention result is unchanged in
++// exact arithmetic - only the quantization noise of the cached K/V improves, which
++// is the point (incoherence processing before quantization).
++static inline ggml_tensor * llama_kv_rot_fwd(ggml_context * ctx, ggml_tensor * cur, ggml_tensor * rot, ggml_tensor * sig) {
++    cur = llama_mul_mat_hadamard(ctx, cur, rot);
++    return sig ? ggml_mul(ctx, cur, sig) : cur;
++}
++
++static inline ggml_tensor * llama_kv_rot_inv(ggml_context * ctx, ggml_tensor * cur, ggml_tensor * rot, ggml_tensor * sig) {
++    cur = sig ? ggml_mul(ctx, cur, sig) : cur;
++    return llama_mul_mat_hadamard(ctx, cur, rot);
++}
++
+ // Prefetch the host pages needed to gather these rows.
+ void llama_prefetch_rows(const ggml_tensor * tensor, const int32_t * rows, size_t n_rows);
+ 
+diff --git a/src/llama-kv-cache.cpp b/src/llama-kv-cache.cpp
+index 7acee23..9f020f0 100644
+--- a/src/llama-kv-cache.cpp
++++ b/src/llama-kv-cache.cpp
+@@ -11,6 +11,7 @@
+ #include <cstring>
+ #include <limits>
+ #include <map>
++#include <random>
+ #include <stdexcept>
+ #include <unordered_map>
+ 
+@@ -314,6 +315,11 @@ llama_kv_cache::llama_kv_cache(
+             ggml_is_quantized(type_k) &&
+             hparams.n_embd_head_k() % 64 == 0;
+ 
++        // whether the K rotation exists for cache-quantization reasons (as opposed to the
++        // lightning-indexer / model-format path below): the TurboQuant sign diagonal
++        // (LLAMA_KV_ROT_SIGNS) applies only to the quantization-driven rotation
++        attn_rot_k_quant = attn_rot_k;
++
+         // always create Hadamard rotation tensors for lightning indexer keys
+         if (model.lid_k_hdmd() && hparams.n_embd_head_k_full == hparams.indexer_head_size) {
+             attn_rot_k = true;
+@@ -325,6 +331,8 @@ llama_kv_cache::llama_kv_cache(
+             ggml_is_quantized(type_v) &&
+             hparams.n_embd_head_v() % 64 == 0;
+ 
++        attn_rot_v_quant = attn_rot_v;
++
+         if (attn_rot_k) {
+             n_rot_k = 64;
+ 
+@@ -367,6 +375,27 @@ llama_kv_cache::llama_kv_cache(
+         }
+     }
+ 
++    // TurboQuant-style randomized KV rotation (arXiv:2504.19874): on top of the Hadamard
++    // rotation, apply a seeded random +/-1 sign diagonal D, so the per-vector transform is
++    // R = D*H (a randomized Hadamard, the standard construction for the "random rotation"
++    // stage of incoherence-processing methods). The Hadamard matrix itself is left untouched
++    // so the GGML_HINT_SRC0_IS_HADAMARD fast paths stay valid; D is applied as elementwise
++    // muls by the graph code (llama_kv_rot_fwd/llama_kv_rot_inv).
++    // 0 = plain Hadamard rotation (the upstream default), nonzero = seed for D.
++    const char * env_rot_signs = getenv("LLAMA_KV_ROT_SIGNS");
++    attn_rot_seed = env_rot_signs != nullptr ? (uint32_t) strtoul(env_rot_signs, nullptr, 10) : 0;
++
++    // the lightning-indexer (lid) models fold the Hadamard rotation into their latent
++    // tables and indexer keys - it is part of the model format there, not of the cache
++    // quantization, so the TurboQuant randomization must not touch it. DeepSeek V4.1
++    // overrides the lid flag to false but applies the rotation the same way in its own
++    // graph code, so exclude it explicitly.
++    if (attn_rot_seed && (model.lid_k_hdmd() || model.arch == LLM_ARCH_DEEPSEEK41)) {
++        LLAMA_LOG_WARN("%s: LLAMA_KV_ROT_SIGNS ignored: this model folds the Hadamard rotation "
++                "into its latent tables, where randomization is not applicable\n", __func__);
++        attn_rot_seed = 0;
++    }
++
+     init_rotation(name_tag);
+ 
+     const char * LLAMA_KV_CACHE_DEBUG = getenv("LLAMA_KV_CACHE_DEBUG");
+@@ -390,7 +419,7 @@ void llama_kv_cache::init_rotation(const char * name_tag) {
+             const auto buft = ggml_backend_buffer_get_type(cache->buffer);
+             auto & ctx = ctx_map[buft];
+             if (!ctx) {
+-                ggml_init_params params = { 2*layers.size()*ggml_tensor_overhead(), nullptr, true };
++                ggml_init_params params = { 4*layers.size()*ggml_tensor_overhead(), nullptr, true };
+                 ctx.reset(ggml_init(params));
+                 if (!ctx) {
+                     throw std::runtime_error("failed to create ggml context for rotation matrices");
+@@ -400,6 +429,36 @@ void llama_kv_cache::init_rotation(const char * name_tag) {
+             auto * rot = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, n_rot, n_rot);
+             ggml_format_name(rot, "cache_%s%s_rot_l%d", name_tag, is_k ? "k" : "v", layer.il);
+             (is_k ? layer.k_rot : layer.v_rot) = rot;
++
++            // TurboQuant-style sign diagonal for this layer (env LLAMA_KV_ROT_SIGNS, see the
++            // constructor). Null for the lightning-indexer caches and for lid models: their
++            // rotation is part of the model format, not of the cache quantization.
++            if (attn_rot_seed && !is_indexer && (is_k ? attn_rot_k_quant : attn_rot_v_quant)) {
++                const int64_t head = is_k ? n_embd_head_k_all : n_embd_head_v_all;
++
++                if (head > 0) {
++                    auto * sig = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_F32, head);
++                    ggml_format_name(sig, "cache_%s%s_sig_l%d", name_tag, is_k ? "k" : "v", layer.il);
++
++                    std::vector<float> & signs = attn_rot_signs[sig];
++                    signs.resize(head);
++
++                    // one diagonal per (layer, K/V)
++                    std::mt19937 rng(attn_rot_seed ^ (0x9e3779b9u*(layer.il + 1)) ^ (is_k ? 0x5bf03635u : 0x1e77e3b1u));
++                    std::uniform_int_distribution<int> coin(0, 1);
++
++                    // the Hadamard op is applied in n_rot-sized chunks over the flattened head,
++                    // so tile the base diagonal with period n_rot
++                    for (int64_t j = 0; j < n_rot; ++j) {
++                        signs[j] = coin(rng) ? 1.0f : -1.0f;
++                    }
++                    for (int64_t j = n_rot; j < head; ++j) {
++                        signs[j] = signs[j - n_rot];
++                    }
++
++                    (is_k ? layer.k_sig : layer.v_sig) = sig;
++                }
++            }
+         }
+     }
+ 
+@@ -412,9 +471,14 @@ void llama_kv_cache::init_rotation(const char * name_tag) {
+ 
+     if (!attn_rot_bufs.no_alloc) {
+         for (const auto & layer : layers) {
+-            for (auto * t : { layer.k_rot, layer.v_rot }) {
++            for (auto * t : { layer.k_rot, layer.v_rot, layer.k_sig, layer.v_sig }) {
+                 if (t) {
+-                    ggml_backend_tensor_set(t, attn_rot_hadamard.at(t->ne[0]).data(), 0, ggml_nbytes(t));
++                    auto it_sig = attn_rot_signs.find(t);
++                    if (it_sig != attn_rot_signs.end()) {
++                        ggml_backend_tensor_set(t, it_sig->second.data(), 0, ggml_nbytes(t));
++                    } else {
++                        ggml_backend_tensor_set(t, attn_rot_hadamard.at(t->ne[0]).data(), 0, ggml_nbytes(t));
++                    }
+                 }
+             }
+         }
+@@ -1629,6 +1693,22 @@ std::vector<ggml_tensor *> llama_kv_cache::get_v_rot() const {
+     return res;
+ }
+ 
++std::vector<ggml_tensor *> llama_kv_cache::get_k_sig() const {
++    std::vector<ggml_tensor *> res(hparams.n_layer_all, nullptr);
++    for (const auto & [il, idx] : map_layer_ids) {
++        res[il] = layers[idx].k_sig;
++    }
++    return res;
++}
++
++std::vector<ggml_tensor *> llama_kv_cache::get_v_sig() const {
++    std::vector<ggml_tensor *> res(hparams.n_layer_all, nullptr);
++    for (const auto & [il, idx] : map_layer_ids) {
++        res[il] = layers[idx].v_sig;
++    }
++    return res;
++}
++
+ void llama_kv_cache::set_input_k_idxs(ggml_tensor * dst, const llama_ubatch * ubatch, const slot_info & sinfo) const {
+     const uint32_t n_tokens = ubatch->n_tokens;
+     GGML_ASSERT(n_tokens == (int64_t) sinfo.size()*sinfo.n_stream());
+@@ -2272,6 +2352,7 @@ ggml_tensor * llama_kv_cache::build_rope_shift(
+                 ggml_tensor * k,
+                 ggml_tensor * shift,
+                 ggml_tensor * rot,
++                ggml_tensor * sig,
+                    uint32_t   il) const {
+     const llama_rope_params rp = is_indexer ? model.get_rope_params_indexer(cparams, il) : model.get_rope_params(cparams, il);
+ 
+@@ -2307,7 +2388,7 @@ ggml_tensor * llama_kv_cache::build_rope_shift(
+ 
+     // rotate back
+     if (rot) {
+-        tmp = llama_mul_mat_hadamard(ctx, tmp, rot);
++        tmp = llama_kv_rot_inv(ctx, tmp, rot, sig);
+     }
+ 
+     // the RMS norm commutes with RoPE, but the weight does not
+@@ -2328,7 +2409,7 @@ ggml_tensor * llama_kv_cache::build_rope_shift(
+ 
+     // rotate fwd
+     if (rot) {
+-        tmp = llama_mul_mat_hadamard(ctx, tmp, rot);
++        tmp = llama_kv_rot_fwd(ctx, tmp, rot, sig);
+     }
+ 
+     return ggml_cpy(ctx, tmp, k);
+@@ -2375,7 +2456,7 @@ ggml_cgraph * llama_kv_cache::build_graph_shift(llm_graph_result * res, llama_co
+             continue;
+         }
+ 
+-        ggml_tensor * cur = build_rope_shift(cparams, ctx, layer.k, inp->k_shift, layer.k_rot, il);
++        ggml_tensor * cur = build_rope_shift(cparams, ctx, layer.k, inp->k_shift, layer.k_rot, layer.k_sig, il);
+ 
+         ggml_build_forward_expand(gf, cur);
+     }
+@@ -3260,6 +3341,14 @@ std::vector<ggml_tensor *> llama_kv_cache_context::get_v_rot() const {
+     return kv->get_v_rot();
+ }
+ 
++std::vector<ggml_tensor *> llama_kv_cache_context::get_k_sig() const {
++    return kv->get_k_sig();
++}
++
++std::vector<ggml_tensor *> llama_kv_cache_context::get_v_sig() const {
++    return kv->get_v_sig();
++}
++
+ void llama_kv_cache_context::set_input_k_shift(ggml_tensor * dst) const {
+     kv->set_input_k_shift(dst);
+ }
+diff --git a/src/llama-kv-cache.h b/src/llama-kv-cache.h
+index bf14ad6..c4607e9 100644
+--- a/src/llama-kv-cache.h
++++ b/src/llama-kv-cache.h
+@@ -242,6 +242,10 @@ public:
+     std::vector<ggml_tensor *> get_k_rot() const;
+     std::vector<ggml_tensor *> get_v_rot() const;
+ 
++    // TurboQuant-style random sign diagonals for the K/V rotation (nullptr = plain Hadamard)
++    std::vector<ggml_tensor *> get_k_sig() const;
++    std::vector<ggml_tensor *> get_v_sig() const;
++
+     void set_input_k_idxs(ggml_tensor * dst, const llama_ubatch * ubatch, const slot_info & sinfo) const;
+     void set_input_v_idxs(ggml_tensor * dst, const llama_ubatch * ubatch, const slot_info & sinfo) const;
+ 
+@@ -294,6 +298,10 @@ private:
+ 
+         ggml_tensor * k_rot = nullptr;
+         ggml_tensor * v_rot = nullptr;
++
++        // seeded random sign diagonal of the TurboQuant-style rotation, R = D*H (nullptr = plain Hadamard)
++        ggml_tensor * k_sig = nullptr;
++        ggml_tensor * v_sig = nullptr;
+     };
+ 
+     bool v_trans = true;  // the value tensor is transposed
+@@ -310,6 +318,18 @@ private:
+     uint32_t n_rot_k = 0;
+     uint32_t n_rot_v = 0;
+ 
++    // env: LLAMA_KV_ROT_SIGNS - nonzero seed enables the TurboQuant-style random sign
++    // diagonal on top of the Hadamard rotation (0 = plain Hadamard, the upstream default)
++    uint32_t attn_rot_seed = 0;
++
++    // whether the K/V rotation tensors exist for cache-quantization reasons (the
++    // TurboQuant sign diagonal applies only to this path, not to the lid/model-format one)
++    bool attn_rot_k_quant = false;
++    bool attn_rot_v_quant = false;
++
++    // host-side staging for the per-layer sign diagonals until they are uploaded
++    std::unordered_map<ggml_tensor *, std::vector<float>> attn_rot_signs;
++
+     // if all layers participating in the cache have constant head size, the value is stored here
+     // otherwise the value is -1
+     int32_t n_embd_head_k_all = 0;
+@@ -365,6 +385,7 @@ private:
+                     ggml_tensor * k,
+                     ggml_tensor * shift,
+                     ggml_tensor * rot,
++                    ggml_tensor * sig,
+                        uint32_t   il) const;
+ 
+     ggml_cgraph * build_graph_shift(
+@@ -460,6 +481,10 @@ public:
+     std::vector<ggml_tensor *> get_k_rot() const;
+     std::vector<ggml_tensor *> get_v_rot() const;
+ 
++    // TurboQuant-style random sign diagonals for the K/V rotation (nullptr = plain Hadamard)
++    std::vector<ggml_tensor *> get_k_sig() const;
++    std::vector<ggml_tensor *> get_v_sig() const;
++
+     void set_input_k_idxs(ggml_tensor * dst, const llama_ubatch * ubatch) const;
+     void set_input_v_idxs(ggml_tensor * dst, const llama_ubatch * ubatch) const;
+ 
+-- 
+2.47.3
+

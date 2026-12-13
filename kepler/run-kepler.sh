@@ -7,7 +7,8 @@
 # GGML_CUDA_KEPLER CUDA build.
 #
 # Usage:
-#   ./run-kepler.sh <model.gguf> [mode] [--kv <preset>] [extra llama-cli args...]
+#   ./run-kepler.sh <model.gguf> [mode] [--kv <preset>] [--kv-rot <seed|0>]
+#                    [--host-kv] [extra llama-app args...]
 #   ./run-kepler.sh --quants        # print the GGUF + KV cache format cheat sheet
 #
 # Modes (default: auto — picks by model file size):
@@ -24,12 +25,27 @@
 #   k8v4    K = q8_0, V = q4_0 ("K8V4")                -> -ctk q8_0 -ctv q4_0
 #   k4v4    K = q4_0, V = q4_0                          -> -ctk q4_0 -ctv q4_0
 #
-#   Current llama.cpp refuses a quantized V cache without FlashAttention
-#   (it errors out), and GGML_CUDA_KEPLER builds ship with FA disabled — so on
-#   a Kepler card the k8v4/k4v4 presets apply the K side only (V stays f16)
-#   and say why. The full flags are emitted when the GPU reports compute
-#   capability >= 6.0 (e.g. you reused this script with a normal build) or
-#   when KEPLER_KV_FORCE_V=1 is set in the environment.
+#   On a stock Kepler build the V side needs FlashAttention (disabled there), so
+#   k8v4/k4v4 apply their K side only. With --host-kv (see below) on a
+#   GGML_CUDA_KEPLER_KV_STREAM build the full K+V flags are emitted.
+#
+# TurboQuant rotation (--kv-rot <seed>, or KEPLER_KV_ROT; default: on for
+# quantized presets, seed 1):
+#   llama.cpp already rotates quantized K/V caches with a Walsh-Hadamard matrix
+#   (the rotation stage of TurboQuant, arXiv:2504.19874). This patch series adds
+#   the paper's randomization on top: LLAMA_KV_ROT_SIGNS=<seed> multiplies in a
+#   seeded +/-1 diagonal, making the transform a random rotation, which further
+#   evens out the coordinates before quantization. Orthogonal transform: exact
+#   attention scores are unchanged; only quantization noise improves. Use
+#   --kv-rot 0 to disable and get the plain upstream Hadamard rotation.
+#
+# Host-resident KV cache (--host-kv, or KEPLER_KV_HOST=1):
+#   MFlashKV-style (MiniMax, github.com/MiniMax-AI/MFlashKV): keep the KV cache
+#   in pinned host RAM instead of VRAM; the streaming attention kernels built by
+#   GGML_CUDA_KEPLER_KV_STREAM fetch it tile by tile over PCIe, dequantizing
+#   q8_0/q4_0 in-kernel. Frees the whole KV share of VRAM (e.g. ~224 MB for a 3B
+#   at 2048 ctx) and unlocks the full K8V4/K4V4 presets on Kepler. Requires a
+#   build with KEPLER_KV_STREAM=ON (the default of build-linux-kepler.sh).
 #
 set -euo pipefail
 
@@ -46,7 +62,12 @@ GGUF weight formats (llama-quantize NAME / convert-hf-to-gguf --outtype NAME):
   q1_0 q2_0                       1.125 / 2.25 bpw minimal 1/2-bit block formats
   mxfp4 nvfp4 f8_e4m3             4.25 / 4.5 / 8 bpw MX / NVFP4 / FP8 (Blackwell/FP8-era formats)
 KV cache types (-ctk / -ctv):     f32 f16 bf16 f8_e4m3 q8_0 q4_0 q4_1 iq4_nl q5_0 q5_1
-  a quantized V cache additionally requires FlashAttention (disabled in Kepler builds)
+  a quantized V cache additionally requires FlashAttention:
+    on Kepler via --host-kv + a GGML_CUDA_KEPLER_KV_STREAM build (streaming kernels)
+    otherwise the presets apply the K side only
+TurboQuant rotation: LLAMA_KV_ROT_SIGNS=<seed> (this patch series, default seed 1
+  via --kv preset above) randomizes the Hadamard KV rotation before quantization
+  (arXiv:2504.19874) — orthogonal, no exact-math effect, less quantization noise
 Unsloth Dynamic (UD-*) GGUFs are ordinary GGUFs built from the types above —
 no special support needed; they run on any current llama.cpp build incl. Kepler.
 QUANTS
@@ -55,11 +76,13 @@ QUANTS
 
 usage() {
     cat >&2 <<'USAGE'
-usage: run-kepler.sh <model.gguf> [mode] [--kv <preset>] [extra llama-cli args...]
+usage: run-kepler.sh <model.gguf> [mode] [--kv <preset>] [--kv-rot <seed|0>] [--host-kv] [extra llama-app args...]
        run-kepler.sh --quants
 
 modes:       auto (default) | tiny | small | medium | large | gen-max | prefill-max
 kv presets:  f16 | int8 | int4 | k8v4 | k4v4     (or export KEPLER_KV=<preset>)
+kv-rot:      TurboQuant rotation seed (default 1 for quantized presets, 0 = off)
+host-kv:     keep the KV cache in host RAM (needs a KEPLER_KV_STREAM build)
 extra args are passed to llama-cli verbatim, after the preset flags
 USAGE
     exit 1
@@ -69,21 +92,34 @@ say() { printf 'run-kepler.sh: %s\n' "$*" >&2; }
 
 if [ "${1:-}" = "--quants" ]; then quants; fi
 
-CLI="${LLAMA_CLI:-./build-kepler/bin/llama-cli}"
+# current llama.cpp names the main binary llama-app; older trees called it llama-cli
+if [ -n "${LLAMA_CLI:-}" ]; then
+    CLI="${LLAMA_CLI}"
+else
+    for cand in ./build-kepler/bin/llama-app ./build-kepler/bin/llama ./build/bin/llama-app ./build/bin/llama ./build-kepler/bin/llama-cli ./build/bin/llama-cli; do
+        if [ -x "${cand}" ]; then CLI="${cand}"; break; fi
+    done
+    CLI="${CLI:-./build-kepler/bin/llama}"
+fi
 MODEL="${1:-}"
 [ -n "${MODEL}" ] || usage
-[ -x "${CLI}" ]   || { say "llama-cli not found at ${CLI} (set LLAMA_CLI=<path>)"; exit 1; }
+[ -x "${CLI}" ]   || { say "llama binary not found at ${CLI} (set LLAMA_CLI=<path>)"; exit 1; }
 [ -f "${MODEL}" ] || { say "model file '${MODEL}' not found"; exit 1; }
 shift
 
-# Pull "--kv <preset>" / "--kv=<preset>" out of the arguments; the rest pass through.
+# Pull the script-owned flags out of the arguments; the rest pass through.
 KV="${KEPLER_KV:-f16}"
+KV_ROT="${KEPLER_KV_ROT:-}"
+HOST_KV="${KEPLER_KV_HOST:-0}"
 PASS=()
 while [ $# -gt 0 ]; do
     case "$1" in
-        --kv)   [ $# -ge 2 ] || usage; KV="$2"; shift 2 ;;
-        --kv=*) KV="${1#--kv=}"; shift ;;
-        *)      PASS+=("$1"); shift ;;
+        --kv)       [ $# -ge 2 ] || usage; KV="$2"; shift 2 ;;
+        --kv=*)     KV="${1#--kv=}"; shift ;;
+        --kv-rot)   [ $# -ge 2 ] || usage; KV_ROT="$2"; shift 2 ;;
+        --kv-rot=*) KV_ROT="${1#--kv-rot=}"; shift ;;
+        --host-kv)  HOST_KV=1; shift ;;
+        *)          PASS+=("$1"); shift ;;
     esac
 done
 if [ "${#PASS[@]}" -gt 0 ]; then
@@ -162,8 +198,9 @@ hybrid_ngl() {
 
 # Build KV cache quantization flags (sets the KV_ARGS array) for the preset in
 # ${KV}. Everything is composed from stock llama.cpp flags — no patched binary
-# needed. On Kepler (cc < 6.0 / no FA in the build) only the K side may be
-# quantized; the V side requires FlashAttention and errors without it.
+# needed. On a stock Kepler build (cc < 6.0, no FA) only the K side may be
+# quantized; the V side needs the streaming attention kernels of a
+# GGML_CUDA_KEPLER_KV_STREAM build, which --host-kv turns on.
 kv_args() {
     KV_ARGS=()
     local cc fa_ok
@@ -172,13 +209,14 @@ kv_args() {
     if [ "${cc}" -ge 60 ] || [ "${KEPLER_KV_FORCE_V:-0}" = "1" ]; then
         fa_ok=1
     fi
+    if [ "${HOST_KV}" = "1" ]; then
+        fa_ok=1
+    fi
     case "${KV}" in
         f16|fp16|off)
             say "KV cache: f16 (no quantization)"
             ;;
         int8|int|8|q8_0)
-            # "INT8": q8_0 K cache is widely considered near-lossless and is
-            # the recommended KV quantization on Kepler.
             say "KV cache: INT8 preset -> K=q8_0 (V stays f16; K-side needs no FlashAttention)"
             KV_ARGS=(-ctk q8_0)
             ;;
@@ -188,25 +226,36 @@ kv_args() {
             ;;
         k8v4)
             if [ "${fa_ok}" = 1 ]; then
-                say "KV cache: K8V4 -> K=q8_0 V=q4_0 with -fa on (FA-capable GPU reported)"
+                if [ "${HOST_KV}" = "1" ]; then
+                    say "KV cache: K8V4 -> K=q8_0 V=q4_0, attention via the host-KV streaming kernels"
+                else
+                    say "KV cache: K8V4 -> K=q8_0 V=q4_0 (-fa on: FA-capable GPU reported)"
+                fi
                 KV_ARGS=(-ctk q8_0 -ctv q4_0 -fa on)
             else
                 say "KV cache: K8V4 requested, but a quantized V cache requires FlashAttention"
-                say "          and GGML_CUDA_KEPLER builds ship with FA disabled (would error)."
+                say "          and stock GGML_CUDA_KEPLER builds ship with FA disabled."
                 say "          Applied the K side only: K=q8_0, V=f16 -> ~23% KV memory saved"
-                say "          (the full K8V4 combo would save ~59%). Set KEPLER_KV_FORCE_V=1"
-                say "          to force the full flags on a FlashAttention-enabled build."
+                say "          (the full K8V4 combo would save ~59%). Rebuild with"
+                say "          KEPLER_KV_STREAM=ON and pass --host-kv to unlock the full preset"
+                say "          on Kepler, or set KEPLER_KV_FORCE_V=1 on an FA build."
                 KV_ARGS=(-ctk q8_0)
             fi
             ;;
         k4v4)
             if [ "${fa_ok}" = 1 ]; then
-                say "KV cache: K4V4 -> K=q4_0 V=q4_0 with -fa on (FA-capable GPU reported)"
+                if [ "${HOST_KV}" = "1" ]; then
+                    say "KV cache: K4V4 -> K=q4_0 V=q4_0, attention via the host-KV streaming kernels"
+                else
+                    say "KV cache: K4V4 -> K=q4_0 V=q4_0 (-fa on: FA-capable GPU reported)"
+                fi
                 KV_ARGS=(-ctk q4_0 -ctv q4_0 -fa on)
             else
                 say "KV cache: K4V4 requested, but a quantized V cache requires FlashAttention"
-                say "          and GGML_CUDA_KEPLER builds ship with FA disabled (would error)."
+                say "          and stock GGML_CUDA_KEPLER builds ship with FA disabled."
                 say "          Applied the K side only: K=q4_0, V=f16 -> ~36% KV memory saved."
+                say "          Rebuild with KEPLER_KV_STREAM=ON and pass --host-kv for the"
+                say "          full preset on Kepler."
                 KV_ARGS=(-ctk q4_0)
             fi
             ;;
@@ -215,6 +264,31 @@ kv_args() {
             usage
             ;;
     esac
+
+    # TurboQuant-style randomized rotation on top of the upstream Hadamard KV
+    # rotation (patch 0004): default seed 1 whenever the cache is quantized,
+    # 0 = keep the plain upstream Hadamard rotation.
+    case "${KV}" in
+        f16|fp16|off)
+            ;;
+        *)
+            KV_ROT="${KV_ROT:-1}"
+            if [ "${KV_ROT}" != "0" ]; then
+                export LLAMA_KV_ROT_SIGNS="${KV_ROT}"
+                say "TurboQuant rotation: LLAMA_KV_ROT_SIGNS=${KV_ROT} (randomized Hadamard; --kv-rot 0 disables)"
+            else
+                say "TurboQuant rotation: disabled (--kv-rot 0), plain Hadamard rotation stays"
+            fi
+            ;;
+    esac
+
+    # host-resident KV cache (patch 0005): requires a GGML_CUDA_KEPLER_KV_STREAM
+    # build; llama.cpp itself enables FlashAttention for the streaming kernels
+    if [ "${HOST_KV}" = "1" ]; then
+        export LLAMA_KV_HOST=1
+        say "KV cache: host-resident (LLAMA_KV_HOST=1) - streamed tile by tile by the"
+        say "          Kepler streaming attention kernels; requires KEPLER_KV_STREAM=ON at build time"
+    fi
 }
 
 case "${MODE}" in

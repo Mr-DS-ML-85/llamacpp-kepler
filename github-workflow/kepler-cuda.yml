@@ -13,6 +13,7 @@ on:
       - 'ggml/CMakeLists.txt'
       - 'ggml/cmake/**'
       - 'kepler/**'
+      - 'scripts/cuda13to11.py'
       - '.github/workflows/kepler-cuda.yml'
   pull_request:
     paths:
@@ -20,6 +21,7 @@ on:
       - 'ggml/CMakeLists.txt'
       - 'ggml/cmake/**'
       - 'kepler/**'
+      - 'scripts/cuda13to11.py'
       - '.github/workflows/kepler-cuda.yml'
 
 jobs:
@@ -43,12 +45,19 @@ jobs:
           bash -n kepler/build-linux-kepler.sh
           bash -n kepler/run-kepler.sh
 
+      - name: cuda13to11 translator selftest (translated snippets must compile for sm_35)
+        run: |
+          # the container ships nvcc 11.4 and g++ 9 - exactly the toolchain the
+          # translator targets; the FP8 shim part runs on the host CPU
+          python3 scripts/cuda13to11.py --selftest --check --arch sm_35
+
       - name: Configure (GGML_CUDA_KEPLER=ON)
         run: |
           cmake -B build-kepler -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
             -DGGML_CUDA=ON \
             -DGGML_CUDA_KEPLER=ON \
+            -DGGML_CUDA_KEPLER_KV_STREAM=ON \
             -DGGML_CUDA_NO_VMM=ON \
             -DLLAMA_CURL=OFF \
             -DLLAMA_BUILD_TESTS=OFF \
@@ -60,11 +69,19 @@ jobs:
             || { echo "Kepler option did not set sm_35 code generation"; grep -o "gencode[^\"]*" build-kepler/build.ninja | head; exit 1; }
           grep -q "GGML_CUDA_NO_FA" build-kepler/build.ninja \
             || { echo "FlashAttention was not disabled for the Kepler build"; exit 1; }
+          grep -q "GGML_CUDA_KEPLER_KV_STREAM" build-kepler/build.ninja \
+            || { echo "KV streaming kernels were not enabled"; exit 1; }
 
-      - name: Build llama-cli
+      - name: Build llama-app
         run: cmake --build build-kepler --parallel "$(nproc)"
 
       - name: Smoke test binary (no GPU expected)
         run: |
-          ./build-kepler/bin/llama-cli --version
-          ./build-kepler/bin/llama-cli --kepler-preset balanced --help >/dev/null || true
+          # binary name varies by tree: llama-app target may write llama-app or llama
+          for BIN in ./build-kepler/bin/llama-app ./build-kepler/bin/llama ./build-kepler/bin/llama-cli; do
+            [ -x "${BIN}" ] && break
+          done
+          echo "binary: ${BIN}"
+          "${BIN}" --version
+          "${BIN}" --kepler-preset balanced --help >/dev/null || true
+          "${BIN}" --list-devices || true

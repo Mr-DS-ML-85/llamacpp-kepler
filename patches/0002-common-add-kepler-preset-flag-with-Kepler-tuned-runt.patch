@@ -1,7 +1,7 @@
-From 0763fad1f1b8bd9a68eaf782a525640797ccce06 Mon Sep 17 00:00:00 2001
+From 51f28dce72c5c900710dec6e5e6b1c174bd1f715 Mon Sep 17 00:00:00 2001
 From: Kepler Patch Builder <kepler-patch@example.invalid>
 Date: Sat, 12 Dec 2026 16:37:41 +0000
-Subject: [PATCH 2/3] common: add --kepler-preset flag with Kepler-tuned
+Subject: [PATCH 2/7] common: add --kepler-preset flag with Kepler-tuned
  runtime defaults
 
 Small-VRAM Kepler cards (e.g. GT 710 2GB) need conservative batch sizes,

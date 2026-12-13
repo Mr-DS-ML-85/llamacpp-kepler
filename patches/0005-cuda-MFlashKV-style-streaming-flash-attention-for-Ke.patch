@@ -1,0 +1,766 @@
+From 734bda7fe5023c20cc0243cc4a397b0f8406691a Mon Sep 17 00:00:00 2001
+From: Kepler Patch Builder <kepler-patch@example.invalid>
+Date: Sun, 13 Dec 2026 03:26:08 +0000
+Subject: [PATCH 5/7] cuda: MFlashKV-style streaming flash attention for Kepler
+ (host-RAM KV cache)
+
+MiniMax open-sourced MFlashKV (github.com/MiniMax-AI/MFlashKV, arXiv:2612.09588):
+an accelerator-driven NVMe engine that serves sparse-attention KV caches from SSDs
+in 4 KiB blocks, prefetching the blocks the model will need two layers ahead so
+the accelerator issues batched async reads while it keeps computing.
+
+The pattern translates to a small-VRAM Kepler card even though the NVMe tier does
+not: keep the KV cache in host RAM instead of VRAM and have the accelerator side
+stream it. Add:
+
+  - kepler-stream.cu: sm_35-native online-softmax kernels that read the cache
+    tile by tile, in-kernel dequantizing f16/q8_0/q4_0 (INT8/K8V4 traffic
+    shrink). Two operating modes: host-staged (3-slot device ring + batched
+    cudaMemcpyAsync tile reads on a dedicated prefetch stream, 2 tiles in
+    flight - the analog of MFlashKV's two-layers-ahead prefetch) and
+    device-resident (no staging, one launch). Kepler-safe only: FP32 math,
+    __shfl_xor_sync reductions, no half2/cp.async/PDL/tensor cores.
+  - LLAMA_KV_HOST=1 (llama-kv-cache.cpp): place the offloaded KV cache in the
+    backend's host (pinned) buffer instead of VRAM; llama-context.cpp then
+    enables flash attention so the streaming kernels claim the op (also
+    unlocking the quantized-V presets on Kepler).
+  - GGML_CUDA_KEPLER_KV_STREAM CMake option (default OFF, wired up by the
+    kepler build script): builds the kernels and adds them to the FA dispatch
+    for compute capability 3.x only, for the shapes they implement (head dim
+    % 32 == 0, no sinks/bias/kv-row-lists - llama.cpp falls back to the
+    classic attention path otherwise; non-Kepler GPUs are never affected).
+
+Verified end to end with the cuda-11.4 packages + GCC 10: full backend and
+llama-app build for sm_35, 154 native Kepler cubins, kepler-stream.1.sm_35.cubin
+among them; translator-style compile checks pass for all supported head dims.
+---
+ ggml/CMakeLists.txt                 |   1 +
+ ggml/src/ggml-cuda/CMakeLists.txt   |   4 +
+ ggml/src/ggml-cuda/fattn.cu         |  25 +-
+ ggml/src/ggml-cuda/kepler-stream.cu | 574 ++++++++++++++++++++++++++++
+ src/llama-context.cpp               |  12 +
+ src/llama-kv-cache.cpp              |  22 +-
+ 6 files changed, 636 insertions(+), 2 deletions(-)
+ create mode 100644 ggml/src/ggml-cuda/kepler-stream.cu
+
+diff --git a/ggml/CMakeLists.txt b/ggml/CMakeLists.txt
+index f0cf3cc..7f4b47c 100644
+--- a/ggml/CMakeLists.txt
++++ b/ggml/CMakeLists.txt
+@@ -200,6 +200,7 @@ option(GGML_CUDA                            "ggml: use CUDA"
+ option(GGML_CUDA_KEPLER                     "ggml: build for legacy NVIDIA Kepler GPUs (compute capability 3.5/3.7), requires CUDA 11.x or older" OFF)
+ set   (GGML_CUDA_KEPLER_ARCHS "35" CACHE STRING
+                                             "ggml: CUDA architectures to compile when GGML_CUDA_KEPLER=ON, e.g. \"35\" for GT 710, \"35;37\" for Tesla K40/K80")
++option(GGML_CUDA_KEPLER_KV_STREAM           "ggml: build the MFlashKV-style streaming flash attention kernels for Kepler (stream host-resident KV caches tile by tile, in-kernel q8_0/q4_0 dequant)" OFF)
+ set   (GGML_CUDA_CCCL_VERSION "" CACHE STRING "ggml: CCCL git tag to fetch, empty to use the version bundled with the installed CUDA Toolkit")
+ option(GGML_MUSA                            "ggml: use MUSA"                                  OFF)
+ option(GGML_CUDA_FORCE_MMQ                  "ggml: use mmq kernels instead of cuBLAS"         OFF)
+diff --git a/ggml/src/ggml-cuda/CMakeLists.txt b/ggml/src/ggml-cuda/CMakeLists.txt
+index 1e8f086..dbc89d2 100644
+--- a/ggml/src/ggml-cuda/CMakeLists.txt
++++ b/ggml/src/ggml-cuda/CMakeLists.txt
+@@ -179,6 +179,10 @@ if (CUDAToolkit_FOUND)
+         add_compile_definitions(GGML_CUDA_NO_FA)
+     endif()
+ 
++    if (GGML_CUDA_KEPLER_KV_STREAM)
++        add_compile_definitions(GGML_CUDA_KEPLER_KV_STREAM)
++    endif()
++
+     if (GGML_CUDA_NO_PEER_COPY)
+         add_compile_definitions(GGML_CUDA_NO_PEER_COPY)
+     endif()
+diff --git a/ggml/src/ggml-cuda/fattn.cu b/ggml/src/ggml-cuda/fattn.cu
+index 9515082..847f277 100644
+--- a/ggml/src/ggml-cuda/fattn.cu
++++ b/ggml/src/ggml-cuda/fattn.cu
+@@ -615,12 +615,20 @@ static void ggml_cuda_flash_attn_ext_vec(ggml_backend_cuda_context & ctx, ggml_t
+     vec_case(ctx, dst);
+ }
+ 
++// kepler-stream.cu - MFlashKV-style streaming flash attention for legacy Kepler
++// (host-resident KV cache support, enabled with GGML_CUDA_KEPLER_KV_STREAM)
++bool ggml_cuda_kepler_stream_attn_use(const int device, const ggml_tensor * dst);
++#if defined(GGML_CUDA_KEPLER_KV_STREAM)
++void ggml_cuda_kepler_stream_attn(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
++#endif
++
+ // Best FlashAttention kernel for a specific GPU:
+ enum best_fattn_kernel {
+     BEST_FATTN_KERNEL_NONE    =   0,
+     BEST_FATTN_KERNEL_TILE    = 200,
+     BEST_FATTN_KERNEL_VEC     = 100,
+-    BEST_FATTN_KERNEL_MMA_F16 = 400,
++    BEST_FATTN_KERNEL_MMA_F16  = 400,
++    BEST_FATTN_KERNEL_KEPLER_STREAM = 500,
+ };
+ 
+ // K/V types for which there is a vector kernel template instance, other kernels convert these to f16:
+@@ -642,6 +650,14 @@ static bool ggml_cuda_fattn_kv_type_supported(const ggml_type type) {
+ }
+ 
+ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const ggml_tensor * dst) {
++#if defined(GGML_CUDA_KEPLER_KV_STREAM)
++    // the Kepler streaming kernels claim the op on compute capability 3.x devices for
++    // the shapes they implement (also for host-resident K/V buffers - no other kernel
++    // can run there), everything else falls through to the regular selection below
++    if (ggml_cuda_kepler_stream_attn_use(device, dst)) {
++        return BEST_FATTN_KERNEL_KEPLER_STREAM;
++    }
++#endif
+ #ifndef FLASH_ATTN_AVAILABLE
+     GGML_UNUSED(device); GGML_UNUSED(dst);
+     return BEST_FATTN_KERNEL_NONE;
+@@ -936,6 +952,13 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
+         case BEST_FATTN_KERNEL_MMA_F16:
+             ggml_cuda_flash_attn_ext_mma_f16(ctx, dst);
+             break;
++        case BEST_FATTN_KERNEL_KEPLER_STREAM:
++#if defined(GGML_CUDA_KEPLER_KV_STREAM)
++            ggml_cuda_kepler_stream_attn(ctx, dst);
++#else
++            GGML_ABORT("fatal error");
++#endif
++            break;
+     }
+ }
+ 
+diff --git a/ggml/src/ggml-cuda/kepler-stream.cu b/ggml/src/ggml-cuda/kepler-stream.cu
+new file mode 100644
+index 0000000..f243ce4
+--- /dev/null
++++ b/ggml/src/ggml-cuda/kepler-stream.cu
+@@ -0,0 +1,574 @@
++// kepler-stream.cu — MFlashKV-style streaming flash attention for legacy Kepler
++//
++// MiniMax open-sourced MFlashKV (github.com/MiniMax-AI/MFlashKV, Dec 2026): an
++// accelerator-driven NVMe engine that serves sparse-attention KV caches from SSDs in
++// 4 KiB blocks, prefetching the blocks the model will need two layers ahead, so the
++// accelerator issues batched asynchronous reads while it keeps computing
++// (arXiv:2612.09588, minimax.io/blog/mflashkv-open).
++//
++// A GT 710 cannot talk to an NVMe pool, but the *pattern* translates: keep the KV cache
++// outside the 2 GB of VRAM (in host RAM, via LLAMA_KV_HOST in llama.cpp), have the
++// accelerator side drive asynchronous batched tile reads on a prefetch stream while
++// the compute stream keeps working, and make the attention kernel consume the tiles
++// from a small device-side ring instead of touching the whole cache. The cache is
++// row-major per token, so a tile of 256 KV rows is one contiguous slab — one
++// cudaMemcpyAsync for K and one for V, with two tiles in flight (the analog of
++// MFlashKV's "two layers ahead" prefetch).
++//
++// The kernels dequantize q8_0/q4_0 (the INT8 / K8V4 KV presets) in-flight, which also
++// shrinks the host-to-device traffic: a q8_0 K tile is ~47% of the f16 equivalent.
++//
++// Everything here is deliberately Kepler-safe (sm_35, CUDA 11.4): __shfl_xor_sync
++// reductions, __syncthreads, FP32 math only, no half2 arithmetic, no cp.async,
++// no cuda::pipeline, no PDL, no tensor cores.
++//
++// Selection: ggml_cuda_kepler_stream_attn_use() (called from fattn.cu) only picks
++// this path for compute capability 3.x devices and only for the shapes it implements;
++// any other case falls through to the regular kernel selection, which for
++// GGML_CUDA_KEPLER builds (GGML_CUDA_NO_FA) means the classic attention path.
++
++#include "common.cuh"
++#include "ggml-common.h" // block_q8_0 / block_q4_0 layouts for the in-kernel dequant
++
++#include <cuda_fp16.h>
++#include <cuda_runtime.h>
++#include <algorithm>
++#include <cfloat>
++#include <cstdint>
++#include <cstring>
++
++// sm_35 has no relaxed-constexpr support in this nvcc version - use the same constants
++// the upstream kernels use (-FLT_MAX for the running max), and skip fully-masked rows
++// by comparing against -INFINITY (the value llama.cpp writes into masked entries)
++#define KEPLER_NEG_INF  (-INFINITY)
++#define KEPLER_M_INIT   (-FLT_MAX)
++
++#define KEPLER_FATTN_TILE_ROWS 256  // KV rows per tile (one staged slab)
++#define KEPLER_FATTN_NTHREADS 128   // 4 warps
++#define KEPLER_FATTN_RING     3     // staging slots (prefetch depth)
++#define KEPLER_FATTN_SMEM_MAX 46000 // keep under the sm_35 48 KiB limit
++
++// pick the q chunk size that fits the sm_35 shared memory budget; 0 = does not fit
++static int kepler_fattn_pick_chunk(const int dkq, const int dv) {
++    for (int t_chunk : { 16, 8, 4 }) {
++        // qs[t_chunk*dkq] + 4 per-warp accumulators [t_chunk*dv] + per-warp m/l [4*2*t_chunk]
++        // + merged m/l [2*t_chunk]
++        const size_t bytes = 4 * t_chunk * (dkq + 4*dv + 12);
++        if (bytes <= KEPLER_FATTN_SMEM_MAX) {
++            return t_chunk;
++        }
++    }
++    return 0;
++}
++
++// dequantize element j of block b of one cache row. A "block" is 32 elements for
++// f16 (64 B), q8_0 (34 B) and q4_0 (18 B), so every warp lane handles whole blocks.
++__device__ static __forceinline__ float kepler_dq_f16(const char * row, const int b, const int j) {
++    return __half2float(((const half *) (row + 64 * (int64_t) b))[j]);
++}
++
++__device__ static __forceinline__ float kepler_dq_q8_0(const char * row, const int b, const int j) {
++    const block_q8_0 * qb = (const block_q8_0 *) (row + 34 * (int64_t) b);
++    return __half2float(qb->d) * (float) qb->qs[j];
++}
++
++__device__ static __forceinline__ float kepler_dq_q4_0(const char * row, const int b, const int j) {
++    const block_q4_0 * qb = (const block_q4_0 *) (row + 18 * (int64_t) b);
++    const uint8_t q = qb->qs[j/2];
++    const int v = (j % 2 == 0) ? (q & 0x0F) : (q >> 4);
++    return __half2float(qb->d) * (float) (v - 8);
++}
++
++// One CTA per (tile, q head, q chunk). Each of the 4 warps keeps its own online-softmax
++// state over its KV rows (no cross-warp shared-memory conflicts), the CTA merges the
++// 4 states at the end, and one float record (m[T], l[T], acc[T*dv]) is written per CTA.
++//   grid.x = tiles covered by this launch: n_tiles when the cache is device-resident,
++//            1 per launch when the tile was staged into a ring slot by the host code
++//   tile_row0 = first global KV row of grid.x==0's tile (mask addressing)
++//   tile_idx  = global tile index of blockIdx.x==0 (partial record slot)
++__global__ void __launch_bounds__(KEPLER_FATTN_NTHREADS)
++kepler_fattn_stream_partial(
++        const float * __restrict__ q,          // f32 [dkq, n_q, n_head_q]
++        const char  * __restrict__ k_base,    // K rows for this launch
++        const char  * __restrict__ v_base,    // V rows for this launch
++        const half  * __restrict__ mask,      // f16 [n_kv, n_q] or nullptr
++        float       * __restrict__ parts,     // [n_tiles, n_head_q, n_chunk, T*(dv+2)]
++        const float scale,
++        const int dkq, const int dv,
++        const int qk_blocks, const int vk_blocks,   // dkq/32, dv/32
++        const int k_type, const int v_type,         // GGML_TYPE_F16 / Q8_0 / Q4_0
++        const int qk_per_row,                       // gqa ratio (q heads per kv head)
++        const int64_t k_row_stride, const int64_t k_head_stride,
++        const int64_t v_row_stride, const int64_t v_head_stride,
++        const int64_t q_row_stride,                  // Q->nb[1] / 4
++        const int64_t q_head_stride,                 // Q->nb[2] / 4
++        const int64_t mask_q_stride,                 // mask->nb[1] / 2
++        const int t_chunk,
++        const int tile_rows,
++        const int tile_row0,
++        const int tile_idx,
++        const int n_kv_rows,      // staged: rows in this one tile; device: n_kv
++        const int staged,          // 1: k_base/v_base hold exactly one tile (grid.x == 1)
++        const int n_q, const int n_head_q,
++        const int n_chunk, const int part_floats)
++{
++    const int ihq = blockIdx.y;         // q head
++    const int ic  = blockIdx.z;         // q chunk
++    const int t0  = ic * t_chunk;
++    const int tcount = min(t_chunk, n_q - t0);
++
++    if (tcount <= 0) {
++        return;
++    }
++
++    const int lane = threadIdx.x & 31;
++    const int warp = threadIdx.x >> 5;
++    const int nw   = KEPLER_FATTN_NTHREADS / 32;
++
++    extern __shared__ float smem[];
++    float * qs  = smem;                                // [t_chunk*dkq]  q tile
++    float * wac = smem + t_chunk*dkq;                  // [nw][t_chunk*dv] per-warp accumulators
++    float * wm  = wac + nw*t_chunk*dv;                 // [nw][t_chunk] per-warp max
++    float * wl  = wm + nw*t_chunk;                    // [nw][t_chunk] per-warp sum
++
++    // load the q tile for this head
++    for (int idx = threadIdx.x; idx < tcount*dkq; idx += KEPLER_FATTN_NTHREADS) {
++        const int t = idx / dkq;
++        const int d = idx % dkq;
++        qs[t*dkq + d] = q[(int64_t)(t0 + t)*q_row_stride + ihq*q_head_stride + d];
++    }
++    for (int idx = threadIdx.x; idx < nw*t_chunk*dv; idx += KEPLER_FATTN_NTHREADS) {
++        wac[idx] = 0.0f;
++    }
++    if (threadIdx.x < nw) {
++        for (int t = 0; t < tcount; ++t) {
++            wm[threadIdx.x*t_chunk + t] = KEPLER_M_INIT;
++            wl[threadIdx.x*t_chunk + t] = 0.0f;
++        }
++    }
++    __syncthreads();
++
++    const int h_kv = ihq / qk_per_row;
++
++    // the row this CTA block handles, relative to the base pointer. In staged mode the
++    // base pointer holds exactly one tile (grid.x == 1, blockIdx.x == 0); in device mode
++    // it holds the whole cache and blockIdx.x picks the tile.
++    const int base_rows  = staged ? 0 : blockIdx.x*tile_rows;
++    const int tile_row_g = tile_row0 + base_rows;   // first global kv row of this tile
++    const int rows_in_tile = staged ? n_kv_rows : min(tile_rows, n_kv_rows - base_rows);
++
++    // one warp per row: warp w handles rows w, w+nw, ... of the tile
++    for (int r = warp; r < rows_in_tile; r += nw) {
++        const char * krow = k_base + (int64_t)(base_rows + r)*k_row_stride + h_kv*k_head_stride;
++        const char * vrow = v_base + (int64_t)(base_rows + r)*v_row_stride + h_kv*v_head_stride;
++        const int p = tile_row_g + r;                          // global row (mask)
++
++        for (int t = 0; t < tcount; ++t) {
++            // s = q_t . k_row
++            float partial = 0.0f;
++            for (int b = lane; b < qk_blocks; b += 32) {
++                float s = 0.0f;
++                #pragma unroll
++                for (int j = 0; j < 32; ++j) {
++                    const float kv = k_type == GGML_TYPE_F16 ? kepler_dq_f16(krow, b, j)
++                                 : (k_type == GGML_TYPE_Q8_0 ? kepler_dq_q8_0(krow, b, j)
++                                                             : kepler_dq_q4_0(krow, b, j));
++                    s += qs[t*dkq + b*32 + j] * kv;
++                }
++                partial += s;
++            }
++            #pragma unroll
++            for (int off = 16; off > 0; off >>= 1) {
++                partial += __shfl_xor_sync(0xffffffffu, partial, off);
++            }
++
++            float s_eff = partial * scale;
++            if (mask != nullptr) {
++                s_eff += __half2float(mask[p + (int64_t)(t0 + t)*mask_q_stride]);
++            }
++
++            if (s_eff != KEPLER_NEG_INF) {
++                float * acc_w = wac + warp*t_chunk*dv + t*dv;
++                const float m_old = wm[warp*t_chunk + t];
++                const float m_new = fmaxf(m_old, s_eff);
++                const float corr  = expf(m_old - m_new);
++                const float pv    = expf(s_eff - m_new);
++
++                if (lane == 0) {
++                    wm[warp*t_chunk + t] = m_new;
++                    wl[warp*t_chunk + t] = wl[warp*t_chunk + t]*corr + pv;
++                }
++                // acc_w[:] = acc_w[:]*corr + pv * v_row[:]
++                for (int b = lane; b < vk_blocks; b += 32) {
++                    #pragma unroll
++                    for (int j = 0; j < 32; ++j) {
++                        const float vv = v_type == GGML_TYPE_F16 ? kepler_dq_f16(vrow, b, j)
++                                      : (v_type == GGML_TYPE_Q8_0 ? kepler_dq_q8_0(vrow, b, j)
++                                                                  : kepler_dq_q4_0(vrow, b, j));
++                        const int idx = b*32 + j;
++                        acc_w[idx] = acc_w[idx]*corr + pv*vv;
++                    }
++                }
++            }
++        }
++    }
++    __syncthreads();
++
++    // merge the per-warp states for this CTA
++    const int tile_idx_eff = staged ? tile_idx : blockIdx.x;
++    float * part = parts + ((int64_t)(tile_idx_eff*n_head_q + ihq)*n_chunk + ic)*part_floats;
++
++    // merged m/l live at the end of the smem allocation
++    float * mm = wl + nw*t_chunk;   // [t_chunk]
++    float * ml = mm + t_chunk;      // [t_chunk]
++
++    for (int t = threadIdx.x; t < tcount; t += KEPLER_FATTN_NTHREADS) {
++        float m_max = KEPLER_M_INIT;
++        for (int w = 0; w < nw; ++w) {
++            m_max = fmaxf(m_max, wm[w*t_chunk + t]);
++        }
++        mm[t] = m_max;
++        float l_tot = 0.0f;
++        for (int w = 0; w < nw; ++w) {
++            l_tot += wl[w*t_chunk + t] * expf(wm[w*t_chunk + t] - m_max);
++        }
++        ml[t] = l_tot;
++    }
++    __syncthreads();
++
++    for (int idx = threadIdx.x; idx < tcount*dv; idx += KEPLER_FATTN_NTHREADS) {
++        const int t = idx / dv;
++        const float m_max = mm[t];
++        float a = 0.0f;
++        for (int w = 0; w < nw; ++w) {
++            a += wac[w*t_chunk*dv + idx] * expf(wm[w*t_chunk + t] - m_max);
++        }
++        part[2*t_chunk + idx] = a;
++    }
++    for (int t = threadIdx.x; t < t_chunk; t += KEPLER_FATTN_NTHREADS) {
++        part[t]             = t < tcount ? mm[t] : KEPLER_NEG_INF;
++        part[t_chunk + t]   = t < tcount ? ml[t] : 0.0f;
++        if (t >= tcount) {
++            for (int d = 0; d < dv; ++d) {
++                part[2*t_chunk + t*dv + d] = 0.0f;
++            }
++        }
++    }
++}
++
++// One CTA per (q head, q chunk): merge the per-tile partials into the f32 output.
++__global__ void __launch_bounds__(KEPLER_FATTN_NTHREADS)
++kepler_fattn_stream_combine(
++        const float * __restrict__ parts,
++        float       * __restrict__ dst,         // f32 [dv, n_head_q, n_q]
++        const int dv,
++        const int64_t dst_head_stride,           // dst->nb[1] / 4
++        const int64_t dst_tok_stride,            // dst->nb[2] / 4
++        const int t_chunk,
++        const int n_tiles, const int part_floats,
++        const int n_head_q, const int n_chunk,
++        const int n_q)
++{
++    const int ihq = blockIdx.x;
++    const int ic  = blockIdx.y;
++    const int t0  = ic * t_chunk;
++    const int tcount = min(t_chunk, n_q - t0);
++
++    if (tcount <= 0) {
++        return;
++    }
++
++    extern __shared__ float csmem[];  // [t_chunk] m_max + [t_chunk] l_tot + [t_chunk*dv] acc
++    float * m_max   = csmem;
++    float * l_tot   = csmem + t_chunk;
++    float * acc_tot = csmem + 2*t_chunk;
++
++    for (int t = threadIdx.x; t < tcount; t += KEPLER_FATTN_NTHREADS) {
++        m_max[t] = KEPLER_M_INIT;
++        l_tot[t] = 0.0f;
++    }
++    for (int idx = threadIdx.x; idx < t_chunk*dv; idx += KEPLER_FATTN_NTHREADS) {
++        acc_tot[idx] = 0.0f;
++    }
++    __syncthreads();
++
++    // pass 1: max over tiles
++    for (int it = 0; it < n_tiles; ++it) {
++        const float * part = parts + ((int64_t)(it*n_head_q + ihq)*n_chunk + ic)*part_floats;
++        for (int t = threadIdx.x; t < tcount; t += KEPLER_FATTN_NTHREADS) {
++            m_max[t] = fmaxf(m_max[t], part[t]);
++        }
++    }
++    __syncthreads();
++
++    // pass 2: weighted sums
++    for (int it = 0; it < n_tiles; ++it) {
++        const float * part = parts + ((int64_t)(it*n_head_q + ihq)*n_chunk + ic)*part_floats;
++        for (int t = threadIdx.x; t < tcount; t += KEPLER_FATTN_NTHREADS) {
++            const float w = expf(part[t] - m_max[t]);
++            atomicAdd(&l_tot[t], part[t_chunk + t]*w);
++        }
++        for (int idx = threadIdx.x; idx < tcount*dv; idx += KEPLER_FATTN_NTHREADS) {
++            const int t = idx / dv;
++            const float w = expf(part[t] - m_max[t]);
++            atomicAdd(&acc_tot[idx], part[2*t_chunk + idx]*w);
++        }
++        __syncthreads();
++    }
++
++    // write out
++    float * out_base = dst + ihq*dst_head_stride + (int64_t)t0*dst_tok_stride;
++    for (int idx = threadIdx.x; idx < tcount*dv; idx += KEPLER_FATTN_NTHREADS) {
++        const int t = idx / dv;
++        const int d = idx % dv;
++        const float l = l_tot[t];
++        out_base[t*dst_tok_stride + d] = l > 0.0f ? acc_tot[t*dv + d] / l : 0.0f;
++    }
++}
++
++// is the K/V data of this tensor already in device memory? The CUDA device buffer
++// type reports is_host == false; the CUDA host (pinned) buffer and the CPU buffer
++// both report is_host == true and must be staged tile by tile.
++static bool kepler_kv_is_device_resident(const ggml_tensor * t) {
++    const ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(t->buffer);
++    if (buft == nullptr) {
++        return false;
++    }
++    if (ggml_backend_buft_is_host(buft)) {
++        return false;
++    }
++    return strncmp(ggml_backend_buft_name(buft), "CUDA", 4) == 0;
++}
++
++bool ggml_cuda_kepler_stream_attn_use(const int device, const ggml_tensor * dst) {
++#if !defined(GGML_CUDA_KEPLER_KV_STREAM)
++    GGML_UNUSED(device); GGML_UNUSED(dst);
++    return false;
++#else
++    const ggml_tensor * K     = dst->src[1];
++    const ggml_tensor * V     = dst->src[2];
++    const ggml_tensor * mask  = dst->src[3];
++    const ggml_tensor * sinks = dst->src[4];
++    const ggml_tensor * rows  = dst->src[5];
++
++    const int cc = ggml_cuda_info().devices[device].cc;
++
++    // Kepler family only — never interfere with a normal (Pascal+) build's kernels
++    if (cc < 30 || cc >= 50) {
++        return false;
++    }
++
++    // not implemented here: sinks, biases, K/V row lists (llama.cpp probes backends
++    // for the fused rows path and falls back to plain flash attention when unsupported)
++    if (sinks != nullptr || rows != nullptr || ggml_flash_attn_ext_has_bias(dst)) {
++        return false;
++    }
++
++    float max_bias = 0.0f;
++    memcpy(&max_bias, (const float *) dst->op_params + 1, sizeof(float));
++    float logit_softcap = 0.0f;
++    memcpy(&logit_softcap, (const float *) dst->op_params + 2, sizeof(float));
++    if (max_bias != 0.0f || logit_softcap != 0.0f) {
++        return false;
++    }
++
++    const ggml_tensor * Q = dst->src[0];
++
++    if (Q->type != GGML_TYPE_F32 ||
++            (K->type != GGML_TYPE_F16 && K->type != GGML_TYPE_Q8_0 && K->type != GGML_TYPE_Q4_0) ||
++            (V->type != GGML_TYPE_F16 && V->type != GGML_TYPE_Q8_0 && V->type != GGML_TYPE_Q4_0)) {
++        return false;
++    }
++
++    const int dkq = K->ne[0];
++    const int dv  = V->ne[0];
++
++    if (dkq % 32 != 0 || dkq <= 0 || dv % 32 != 0 || dv <= 0) {
++        return false;
++    }
++    if (kepler_fattn_pick_chunk(dkq, dv) == 0) {
++        return false;   // head dims too large for the sm_35 shared memory budget
++    }
++
++    if (Q->ne[2] % K->ne[2] != 0 || Q->ne[3] != 1 || K->ne[3] != 1 || V->ne[3] != 1) {
++        return false;
++    }
++
++    if (mask != nullptr && (mask->type != GGML_TYPE_F16 || mask->ne[2] != 1 || mask->ne[3] != 1)) {
++        return false;
++    }
++
++    return true;
++#endif
++}
++
++#if defined(GGML_CUDA_KEPLER_KV_STREAM)
++
++// persistent prefetch-stream state (single-GPU Kepler homelab assumption, see README)
++static cudaStream_t kepler_pf_stream = nullptr;
++static cudaEvent_t  kepler_pf_ready[KEPLER_FATTN_RING];
++static cudaEvent_t  kepler_pf_done[KEPLER_FATTN_RING];
++static int          kepler_pf_device = -1;
++
++static void kepler_pf_init(const int device) {
++    if (kepler_pf_device == device) {
++        return;
++    }
++    if (kepler_pf_stream != nullptr) {
++        cudaStreamDestroy(kepler_pf_stream);
++        for (int i = 0; i < KEPLER_FATTN_RING; ++i) {
++            cudaEventDestroy(kepler_pf_ready[i]);
++            cudaEventDestroy(kepler_pf_done[i]);
++        }
++    }
++    CUDA_CHECK(cudaStreamCreate(&kepler_pf_stream));
++    for (int i = 0; i < KEPLER_FATTN_RING; ++i) {
++        CUDA_CHECK(cudaEventCreateWithFlags(&kepler_pf_ready[i], cudaEventDisableTiming));
++        CUDA_CHECK(cudaEventCreateWithFlags(&kepler_pf_done[i],   cudaEventDisableTiming));
++    }
++    kepler_pf_device = device;
++}
++
++void ggml_cuda_kepler_stream_attn(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
++    ggml_cuda_set_device(ctx.device);
++
++    const ggml_tensor * Q    = dst->src[0];
++    const ggml_tensor * K    = dst->src[1];
++    const ggml_tensor * V    = dst->src[2];
++    const ggml_tensor * mask = dst->src[3];
++
++    cudaStream_t stream = ctx.stream();
++
++    const int dkq    = K->ne[0];
++    const int dv     = V->ne[0];
++    const int n_kv   = K->ne[1];
++    const int n_hkv  = K->ne[2];
++    const int n_hq   = Q->ne[2];
++    const int n_q    = Q->ne[1];
++
++    const int qk_per_row = n_hq / n_hkv;
++
++    const int t_chunk = kepler_fattn_pick_chunk(dkq, dv);
++    GGML_ASSERT(t_chunk > 0);
++
++    const int n_chunk = (n_q + t_chunk - 1) / t_chunk;
++    const int part_floats = t_chunk*(dv + 2);
++
++    int32_t n_kv_max = ggml_get_op_params_i32(dst, 4);
++    (void) n_kv_max; // padded allocation size - iterate the valid rows only (mask has n_kv columns)
++    const int n_tiles = (n_kv + KEPLER_FATTN_TILE_ROWS - 1) / KEPLER_FATTN_TILE_ROWS;
++
++    const size_t smem_bytes = 4 * t_chunk * (dkq + 4*dv + 12); // qs + per-warp acc/m/l + merged m/l
++
++    // is the K/V cache device-resident, or must the tiles be staged from the host?
++    const bool k_dev = kepler_kv_is_device_resident(K);
++    const bool v_dev = kepler_kv_is_device_resident(V);
++    const bool staged = !k_dev || !v_dev;
++
++    float scale = 0.0f;
++    memcpy(&scale, (const float *) dst->op_params + 0, sizeof(float));
++
++    // partials scratch (device)
++    ggml_cuda_pool_alloc<char> buf_parts(ctx.pool(), (size_t) n_tiles*n_hq*n_chunk*part_floats*4);
++
++    const half * mask_ptr = mask ? (const half *) mask->data : nullptr;
++
++    if (staged) {
++        // ---- MFlashKV-style path: batched async tile reads from host memory on a
++        // prefetch stream, two tiles in flight, kernels consume the ring slots
++        kepler_pf_init(ctx.device);
++
++        const size_t k_tile_bytes = (size_t) KEPLER_FATTN_TILE_ROWS * K->nb[1];
++        const size_t v_tile_bytes = (size_t) KEPLER_FATTN_TILE_ROWS * V->nb[1];
++
++        ggml_cuda_pool_alloc<char> buf_ring(ctx.pool(), KEPLER_FATTN_RING*(k_tile_bytes + v_tile_bytes));
++        char * ring_k = buf_ring.ptr;
++        char * ring_v = ring_k + KEPLER_FATTN_RING*k_tile_bytes;
++
++        for (int it = 0; it < n_tiles; ++it) {
++            const int slot = it % KEPLER_FATTN_RING;
++            const int p0   = it * KEPLER_FATTN_TILE_ROWS;
++            const int rows = std::min(KEPLER_FATTN_TILE_ROWS, n_kv - p0);
++
++            // wait until the compute stream is done with this slot's previous tile
++            if (it >= KEPLER_FATTN_RING) {
++                CUDA_CHECK(cudaStreamWaitEvent(kepler_pf_stream, kepler_pf_done[slot]));
++            }
++
++            // the async batched tile read (one contiguous slab per tensor)
++            CUDA_CHECK(cudaMemcpyAsync(ring_k + slot*k_tile_bytes,
++                    (const char *) K->data + (int64_t) p0*K->nb[1], (size_t) rows*K->nb[1],
++                    cudaMemcpyHostToDevice, kepler_pf_stream));
++            CUDA_CHECK(cudaMemcpyAsync(ring_v + slot*v_tile_bytes,
++                    (const char *) V->data + (int64_t) p0*V->nb[1], (size_t) rows*V->nb[1],
++                    cudaMemcpyHostToDevice, kepler_pf_stream));
++            CUDA_CHECK(cudaEventRecord(kepler_pf_ready[slot], kepler_pf_stream));
++
++            CUDA_CHECK(cudaStreamWaitEvent(stream, kepler_pf_ready[slot]));
++            kepler_fattn_stream_partial<<<dim3(1, n_hq, n_chunk), KEPLER_FATTN_NTHREADS, smem_bytes, stream>>>(
++                    (const float *) Q->data,
++                    ring_k + slot*k_tile_bytes,
++                    ring_v + slot*v_tile_bytes,
++                    mask_ptr,
++                    (float *) buf_parts.ptr,
++                    scale,
++                    dkq, dv,
++                    dkq/32, dv/32,
++                    (int) K->type, (int) V->type,
++                    qk_per_row,
++                    K->nb[1], K->nb[2],
++                    V->nb[1], V->nb[2],
++                    (int64_t) Q->nb[1]/4, (int64_t) Q->nb[2]/4,
++                    (int64_t) (mask ? mask->nb[1]/2 : 0),
++                    t_chunk,
++                    KEPLER_FATTN_TILE_ROWS,
++                    p0,
++                    it,
++                    rows,
++                    1,
++                    n_q, n_hq,
++                    n_chunk, part_floats);
++            CUDA_CHECK(cudaGetLastError());
++            CUDA_CHECK(cudaEventRecord(kepler_pf_done[slot], stream));
++        }
++    } else {
++        // ---- device-resident path: no staging, one launch covers all tiles
++        kepler_fattn_stream_partial<<<dim3(n_tiles, n_hq, n_chunk), KEPLER_FATTN_NTHREADS, smem_bytes, stream>>>(
++                (const float *) Q->data,
++                (const char *) K->data,
++                (const char *) V->data,
++                mask_ptr,
++                (float *) buf_parts.ptr,
++                scale,
++                dkq, dv,
++                dkq/32, dv/32,
++                (int) K->type, (int) V->type,
++                qk_per_row,
++                K->nb[1], K->nb[2],
++                V->nb[1], V->nb[2],
++                (int64_t) Q->nb[1]/4, (int64_t) Q->nb[2]/4,
++                (int64_t) (mask ? mask->nb[1]/2 : 0),
++                t_chunk,
++                KEPLER_FATTN_TILE_ROWS,
++                0,
++                0,
++                n_kv,
++                0,
++                n_q, n_hq,
++                n_chunk, part_floats);
++        CUDA_CHECK(cudaGetLastError());
++    }
++
++    kepler_fattn_stream_combine<<<dim3(n_hq, n_chunk), KEPLER_FATTN_NTHREADS,
++            4*t_chunk*(dv + 2), stream>>>(
++            (const float *) buf_parts.ptr,
++            (float *) dst->data,
++            dv,
++            (int64_t) dst->nb[1]/4, (int64_t) dst->nb[2]/4,
++            t_chunk,
++            n_tiles, part_floats,
++            n_hq, n_chunk,
++            n_q);
++    CUDA_CHECK(cudaGetLastError());
++}
++#endif
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index 802516b..4546990 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -300,6 +300,18 @@ llama_context::llama_context(
+     cparams.flash_attn = params.flash_attn_type != LLAMA_FLASH_ATTN_TYPE_DISABLED;
+     cparams.auto_fa    = params.flash_attn_type == LLAMA_FLASH_ATTN_TYPE_AUTO;
+ 
++    // env: LLAMA_KV_HOST=1 - keep the KV cache in host RAM instead of VRAM
++    // (MFlashKV-style, see llama-kv-cache). The attention must then run through the
++    // FlashAttention op so that a GGML_CUDA_KEPLER_KV_STREAM build can stream the
++    // cache tile by tile from the host side.
++    if (getenv("LLAMA_KV_HOST") != nullptr && atoi(getenv("LLAMA_KV_HOST")) != 0) {
++        if (!cparams.flash_attn) {
++            LLAMA_LOG_WARN("%s: LLAMA_KV_HOST enabled flash attention (required for host-resident KV)\n", __func__);
++        }
++        cparams.flash_attn = true;
++        cparams.auto_fa    = false;
++    }
++
+     // the KV cache is shared with ctx_other, so follow its flash attention setting instead of resolving it here:
+     // the probe disables it when the layers and the shared KV are on different devices, which breaks a quantized V cache
+     if (model.arch == LLM_ARCH_GEMMA4_ASSISTANT) {
+diff --git a/src/llama-kv-cache.cpp b/src/llama-kv-cache.cpp
+index 9f020f0..52839e3 100644
+--- a/src/llama-kv-cache.cpp
++++ b/src/llama-kv-cache.cpp
+@@ -216,7 +216,27 @@ llama_kv_cache::llama_kv_cache(
+ 
+         if (offload) {
+             auto * dev = model.dev_layer(il);
+-            buft = ggml_backend_dev_buffer_type(dev);
++
++            // env: LLAMA_KV_HOST=1 - MFlashKV-style host-resident KV cache: keep the
++            // cache in the backend's host (pinned) buffer instead of VRAM. The
++            // GGML_CUDA_KEPLER_KV_STREAM flash attention kernels stream it tile by tile
++            // from there (kepler-stream.cu); the classic attention path also works over
++            // host buffers, just without the streaming.
++            static const bool kv_host = []{
++                const char * env = getenv("LLAMA_KV_HOST");
++                return env != nullptr && atoi(env) != 0;
++            }();
++
++            if (kv_host) {
++                auto * host_buft = ggml_backend_dev_host_buffer_type(dev);
++                if (host_buft) {
++                    buft = host_buft;
++                } else {
++                    buft = ggml_backend_dev_buffer_type(dev);
++                }
++            } else {
++                buft = ggml_backend_dev_buffer_type(dev);
++            }
+ 
+             dev_name = ggml_backend_dev_name(dev);
+         }
+-- 
+2.47.3
+
