@@ -1,0 +1,370 @@
+From 50486ab39a124ec13ada240d855970887e36561f Mon Sep 17 00:00:00 2001
+From: Kepler Patch Builder <kepler-patch@example.invalid>
+Date: Sun, 13 Dec 2026 07:54:36 +0000
+Subject: [PATCH 08/10] cuda: legacy cuBLAS/batched-GEMM path for pre-Maxwell
+ (Kepler runtime fix)
+
+cuBLAS 11.x refuses to dispatch any of the generic GEMM entry points
+(cublasGemmEx / cublasGemmStridedBatchedEx / cublasGemmBatchedEx) to
+compute capability < 5.0 NVIDIA devices: every call returns
+CUBLAS_STATUS_ARCH_MISMATCH - even for plain F32 with
+CUBLAS_GEMM_DEFAULT - although the sm_35 SGEMM cubins are present in
+the library (verified on a GeForce GT 710 / GK208B, CUDA 11.4.48,
+libcublas.so.11.5.2.43: cuobjdump lists sm_35 cubins, only the legacy
+cublasSgemm* family dispatches to the hardware).
+
+Upstream ggml_cuda_mul_mat_cublas_impl() routed every batched matmul
+(attention KQ/KQV with GQA head broadcast, mul_mat_id fallbacks) through
+those dead entry points, so a Kepler build compiled cleanly but aborted
+on the first prompt-processing GEMM. Single-matrix F32 shapes already
+used legacy cublasSgemm and worked.
+
+Fix the runtime path for cc < GGML_CUDA_CC_MAXWELL (new constant, 500):
+
+  - ggml_cuda_mul_mat_cublas(): force F32 compute after the env override
+    (GGML_CUDA_CUBLAS_COMPUTE_TYPE can no longer re-select the dead
+    F16/BF16 Ex routes on this hardware; the BF16 leak for small ne11 is
+    closed as well)
+
+  - ggml_cuda_mul_mat_cublas_impl(): batched shapes (ne12*ne13 > 1) go to
+    the new tiled F32 GEMM kernel in ggml-cuda/legacy-gemm.cu (16x16
+    tiles, shared-memory K steps, 64-bit indexing, GQA r2/r3 broadcast,
+    token-major src1/dst strides exactly matching the cublasSgemm(T,N)
+    call it replaces; index math validated against a reference GEMM for
+    attention-shaped and edge-case tensors)
+
+  - GGML_CUDA_KEPLER_LEGACY_BLAS_BATCHED=1 optionally tries NVIDIA's own
+    legacy cublasSgemmStridedBatched / cublasSgemmBatched first (same
+    kernel family as the working cublasSgemm, but unverified on real
+    Kepler hardware); on any non-success status we log once and fall back
+    to the GGML kernel, so the opt-in can never abort the process
+
+Decode is unaffected: mul_mat_vec_q (MMVQ) has always had a scalar
+pre-dp4a path and handles batch <= 8 without cuBLAS, so token
+generation keeps the quantized weights resident and never reaches a
+GEMM entry point at all.
+
+Single-matrix shapes (dense layer weights during prefill) keep the
+existing legacy cublasSgemm route; F8_E4M3 weights cannot reach the
+cublasLt path on Kepler (stub below CUDA 11.8, runtime-gated above).
+---
+ ggml/src/ggml-cuda/common.cuh      |   1 +
+ ggml/src/ggml-cuda/ggml-cuda.cu    | 108 +++++++++++++++++++++++++++
+ ggml/src/ggml-cuda/legacy-gemm.cu  | 114 +++++++++++++++++++++++++++++
+ ggml/src/ggml-cuda/legacy-gemm.cuh |  39 ++++++++++
+ 4 files changed, 262 insertions(+)
+ create mode 100644 ggml/src/ggml-cuda/legacy-gemm.cu
+ create mode 100644 ggml/src/ggml-cuda/legacy-gemm.cuh
+
+diff --git a/ggml/src/ggml-cuda/common.cuh b/ggml/src/ggml-cuda/common.cuh
+index a5b13d6..edc77da 100644
+--- a/ggml/src/ggml-cuda/common.cuh
++++ b/ggml/src/ggml-cuda/common.cuh
+@@ -47,6 +47,7 @@
+ #define CUDART_HMAX   11070 // CUDA 11.7, min. ver. for which __hmax and __hmax2 are known to work (may be higher than needed)
+ #define CUDART_HMASK  12000 // CUDA 12.0, min. ver. for half2 -> uint mask comparisons
+ 
++#define GGML_CUDA_CC_MAXWELL         500 // last arch for which cuBLAS 11.x only dispatches the legacy cublasSgemm* GEMM entry points
+ #define GGML_CUDA_CC_PASCAL          600
+ #define GGML_CUDA_CC_DP4A            610 // minimum compute capability for __dp4a, an intrinsic for byte-wise dot products
+ #define GGML_CUDA_CC_VOLTA           700
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index 42e2d77..222bd75 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -33,6 +33,7 @@
+ #include "ggml-cuda/getrows.cuh"
+ #include "ggml-cuda/im2col.cuh"
+ #include "ggml-cuda/internal-ops.cuh"
++#include "ggml-cuda/legacy-gemm.cuh"
+ #include "ggml-cuda/mmf.cuh"
+ #include "ggml-cuda/mmq.cuh"
+ #include "ggml-cuda/mmq-few.cuh"
+@@ -2052,6 +2053,96 @@ static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
+     const int64_t r2 = ne12/ne02;
+     const int64_t r3 = ne13/ne03;
+ 
++#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
++    // Legacy NVIDIA pre-Maxwell GPUs (Kepler, cc 3.5/3.7): see the comment in
++    // ggml_cuda_mul_mat_cublas(). cuBLAS 11.x refuses to dispatch the generic
++    // Ex/batched GEMM entry points on this hardware, so all batched shapes
++    // (attention KQ/KQV and friends) go through the tiled legacy kernel
++    // instead. GGML_CUDA_KEPLER_LEGACY_BLAS_BATCHED=1 opts into trying
++    // NVIDIA's own legacy batched SGEMM entry points first (they use the same
++    // SGEMM kernels as the working cublasSgemm, but are not verified on real
++    // Kepler hardware); on any non-success status we fall back to the
++    // legacy kernel, so the opt-in can never abort the process.
++    if (compute_type == GGML_TYPE_F32 && ne12*ne13 > 1 &&
++            GGML_CUDA_CC_IS_NVIDIA(cc) && cc < GGML_CUDA_CC_MAXWELL) {
++        static const bool try_legacy_blas = []() {
++            const char * env = getenv("GGML_CUDA_KEPLER_LEGACY_BLAS_BATCHED");
++            return env != nullptr && env[0] == '1';
++        }();
++
++        bool done = false;
++
++        if (try_legacy_blas) {
++            static bool warned = false;
++
++            if (r2 == 1 && r3 == 1 && is_src0_cont_2 && is_src1_cont_2) {
++                const cublasStatus_t stat = cublasSgemmStridedBatched(cublas_h,
++                        CUBLAS_OP_T, CUBLAS_OP_N,
++                        (int) ne01, (int) ne11, (int) ne10,
++                        *(const float *) alpha, (const float *) src0_ptr, (int) s01,
++                        (ne02 == 1 ? s03 : s02),
++                        (const float *) src1_ptr, (int) s11,
++                        (ne12 == 1 ? s13 : s12),
++                        *(const float *) beta, (float *) dst_ptr, (int) ldc, ne1*ldc,
++                        (int) (ne12*ne13));
++                done = stat == CUBLAS_STATUS_SUCCESS;
++                if (!done && !warned) {
++                    warned = true;
++                    GGML_LOG_WARN("%s: cublasSgemmStridedBatched failed with status %d on this device, "
++                                  "using the legacy GGML kernel for batched GEMM\n", __func__, (int) stat);
++                }
++            } else {
++                // broadcast (e.g. GQA KQ with n_head != n_head_kv): pointer-array batched
++                const int64_t ne23 = ne12*ne13;
++
++                ggml_cuda_pool_alloc<const void *> ptrs_src(ctx.pool(), 2*ne23);
++                ggml_cuda_pool_alloc<      void *> ptrs_dst(ctx.pool(), 1*ne23);
++
++                const dim3 grid_dims((ne13 + 15) / 16, (ne12 + 15) / 16);
++                k_compute_batched_ptrs<<<grid_dims, dim3(16, 16), 0, main_stream>>>(
++                        src0_ptr, src1_ptr, dst_ptr,
++                        ptrs_src.get(), ptrs_dst.get(),
++                        ne12, ne13,
++                        ne23,
++                        s02*sizeof(float), s03*sizeof(float),
++                        s12*sizeof(float), s13*sizeof(float),
++                        nbd2, nbd3,
++                        r2, r3);
++
++                CUDA_CHECK(cudaGetLastError());
++
++                const cublasStatus_t stat = cublasSgemmBatched(cublas_h,
++                        CUBLAS_OP_T, CUBLAS_OP_N,
++                        (int) ne01, (int) ne11, (int) ne10,
++                        *(const float *) alpha,
++                        (const float * const *) (ptrs_src.get() + 0*ne23), (int) s01,
++                        (const float * const *) (ptrs_src.get() + 1*ne23), (int) s11,
++                        *(const float *) beta, (float * const *) ptrs_dst.get(), (int) ldc,
++                        (int) ne23);
++                done = stat == CUBLAS_STATUS_SUCCESS;
++                if (!done && !warned) {
++                    warned = true;
++                    GGML_LOG_WARN("%s: cublasSgemmBatched failed with status %d on this device, "
++                                  "using the legacy GGML kernel for batched GEMM\n", __func__, (int) stat);
++                }
++            }
++        }
++
++        if (!done) {
++            // tiled batched GEMM, always correct on cc >= 3.0, quant-safe fallback
++            ggml_cuda_mul_mat_batched_f32_legacy(src0_ptr, s01, s02, s03,
++                    src1_ptr, s11, s12, s13,
++                    dst_ddf, ldc, (int64_t) (dst->nb[2] / sizeof(float)), (int64_t) (dst->nb[3] / sizeof(float)),
++                    ne01, ne11, ne10,
++                    ne12, ne13, r2, r3,
++                    main_stream);
++        }
++
++        // dst is F32 and was written in place — skip the to-f32 epilogue below
++        return;
++    }
++#endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
++
+     // Theoretically cublasGemmStridedBatchedEx would always work, even for a single matrix.
+     // However, for some old NVIDIA and AMD GPUs the strided/Ex GEMM is much slower,
+     //     probably because the internal kernel selection logic is suboptimal.
+@@ -2177,6 +2268,23 @@ static void ggml_cuda_mul_mat_cublas(ggml_backend_cuda_context & ctx, const ggml
+         }
+     }
+ 
++    // Legacy NVIDIA pre-Maxwell GPUs (Kepler, cc 3.5/3.7): cuBLAS 11.x only
++    // dispatches the legacy cublasSgemm* entry points for compute capability
++    // < GGML_CUDA_CC_MAXWELL. Every generic/Ex GEMM call returns
++    // CUBLAS_STATUS_ARCH_MISMATCH on this hardware — even plain F32 with
++    // CUBLAS_GEMM_DEFAULT (verified on a GT 710 with CUDA 11.4.48,
++    // libcublas.so.11.5.2.43, where cuobjdump confirms the sm_35 cubins
++    // exist but the Ex/batched dispatcher refuses to reach them).
++    // Forcing F32 compute (after the env override, so it cannot be defeated)
++    // routes every GEMM through paths that work on this hardware:
++    // single-matrix shapes via legacy cublasSgemm, batched shapes via the
++    // tiled kernel in ggml-cuda/legacy-gemm.cu, optionally trying NVIDIA's
++    // own legacy batched SGEMM entry points first — see the corresponding
++    // block in ggml_cuda_mul_mat_cublas_impl().
++    if (GGML_CUDA_CC_IS_NVIDIA(cc) && cc < GGML_CUDA_CC_MAXWELL) {
++        compute_type = GGML_TYPE_F32;
++    }
++
+     constexpr size_t max_src0_convert_size = 512ull * 1024 * 1024;
+     const size_t src0_f32_size = ggml_nelements(src0) * sizeof(float);
+ 
+diff --git a/ggml/src/ggml-cuda/legacy-gemm.cu b/ggml/src/ggml-cuda/legacy-gemm.cu
+new file mode 100644
+index 0000000..cff7814
+--- /dev/null
++++ b/ggml/src/ggml-cuda/legacy-gemm.cu
+@@ -0,0 +1,114 @@
++#include "legacy-gemm.cuh"
++
++#include "common.cuh"
++
++// Tiled F32 GEMM for pre-Maxwell NVIDIA GPUs (Kepler). See legacy-gemm.cuh
++// for why this exists. One block of 256 threads computes a 16x16 output
++// tile with 16-deep shared-memory K steps; blocks grid-stride over all
++// tiles of all batches (consecutive blocks share a batch, so A/B tiles
++// get L2 reuse). Every index is 64-bit: attention batch shapes routinely
++// exceed 2^31 total elements.
++//
++// ggml memory model (matches the cublasSgemm(T, N, m, n, k, A, lda, B, ldb, C, ldc)
++// call this replaces):
++//   dst(i01, i11, i12, i13) = sum_k src0(i01, k, i02, i03) * src1(k, i11, i12, i13)
++//   with i02 = i12/r2, i03 = i13/r3, and
++//     src0 element (i01, k)        at  i01*s00 + k        ("feature-major")
++//     src1 element (k,   i11)      at  i11*s10 + k        ("token-major")
++//     dst  element (i01, i11)      at  i11*s1  + i01      ("token-major")
++
++#define LEGACY_GEMM_TILE 16 // 16x16 output tile, 16-deep K step, 16x16 threads
++
++static __global__ void __launch_bounds__(LEGACY_GEMM_TILE*LEGACY_GEMM_TILE)
++k_legacy_gemm_f32(
++        const float * __restrict__ src0, int64_t s00, int64_t s02, int64_t s03,
++        const float * __restrict__ src1, int64_t s10, int64_t s12, int64_t s13,
++        float       * __restrict__ dst,  int64_t s1,  int64_t s2,  int64_t s3,
++        int64_t ne01, int64_t ne11, int64_t ne10,
++        int64_t ne12, int64_t ne13, int64_t r2, int64_t r3,
++        int64_t tiles_m, int64_t tiles_n) {
++    __shared__ float as[LEGACY_GEMM_TILE][LEGACY_GEMM_TILE + 1]; // +1 to reduce bank conflicts
++    __shared__ float bs[LEGACY_GEMM_TILE][LEGACY_GEMM_TILE + 1];
++
++    const int64_t tiles_per_batch = tiles_m * tiles_n;
++    const int64_t n_batch        = ne12 * ne13;
++    const int64_t total_tiles    = tiles_per_batch * n_batch;
++
++    const int ty = threadIdx.y; // row within tile: dst feature index (ne01 dim)
++    const int tx = threadIdx.x; // col within tile: dst token index  (ne11 dim)
++
++    for (int64_t blk = blockIdx.x; blk < total_tiles; blk += gridDim.x) {
++        const int64_t i_batch = blk / tiles_per_batch;
++        const int64_t tile    = blk % tiles_per_batch;
++        const int64_t i12     = i_batch % ne12;
++        const int64_t i13     = i_batch / ne12;
++        const int64_t i02     = i12 / r2;
++        const int64_t i03     = i13 / r3;
++
++        const int64_t m = (tile / tiles_n)*LEGACY_GEMM_TILE + ty; // dst feature
++        const int64_t n = (tile % tiles_n)*LEGACY_GEMM_TILE + tx; // dst token
++
++        const float * src0_b = src0 + i02*s02 + i03*s03;
++        const float * src1_b = src1 + i12*s12 + i13*s13;
++        float       * dst_b  = dst  + i12*s2  + i13*s3;
++
++        const bool m_ok = m < ne01;
++        const bool n_ok = n < ne11;
++
++        float acc = 0.0f;
++        for (int64_t k0 = 0; k0 < ne10; k0 += LEGACY_GEMM_TILE) {
++            // Thread (ty, tx) loads:
++            //   as[ty][tx] = A[m][k0+tx]      (k-contiguous -> coalesced along tx)
++            //   bs[tx][ty] = B[n0+ty][k0+tx]   (stored transposed: position [p][q]
++            //                                 holds B[k0+p][n0+q], so that the
++            //                                 compute phase reads bs[j][tx])
++            //   where n0+ty = tile's token-row base + ty.
++            const int64_t n_ld = (tile % tiles_n)*LEGACY_GEMM_TILE + ty;
++            const bool a_ok = m_ok && (k0 + tx) < ne10;
++            const bool b_ok = n_ld < ne11 && (k0 + tx) < ne10;
++            as[ty][tx] = a_ok ? src0_b[m*s00 + (k0 + tx)]     : 0.0f;
++            bs[tx][ty] = b_ok ? src1_b[n_ld*s10 + (k0 + tx)]  : 0.0f;
++            __syncthreads();
++#pragma unroll
++            for (int j = 0; j < LEGACY_GEMM_TILE; ++j) {
++                // as[ty][j] = A[m][k0+j]; bs[j][tx] = B[k0+j][n]
++                acc = fmaf(as[ty][j], bs[j][tx], acc);
++            }
++            __syncthreads();
++        }
++
++        if (m_ok && n_ok) {
++            dst_b[n*s1 + m] = acc;
++        }
++    }
++}
++
++void ggml_cuda_mul_mat_batched_f32_legacy(
++        const float * src0, int64_t s00, int64_t s02, int64_t s03,
++        const float * src1, int64_t s10, int64_t s12, int64_t s13,
++        float       * dst,  int64_t s1,  int64_t s2,  int64_t s3,
++        int64_t ne01, int64_t ne11, int64_t ne10,
++        int64_t ne12, int64_t ne13, int64_t r2, int64_t r3,
++        cudaStream_t stream) {
++
++    const int64_t tiles_m = (ne01 + LEGACY_GEMM_TILE - 1) / LEGACY_GEMM_TILE;
++    const int64_t tiles_n = (ne11 + LEGACY_GEMM_TILE - 1) / LEGACY_GEMM_TILE;
++    const int64_t total_tiles = tiles_m * tiles_n * ne12 * ne13;
++
++    if (total_tiles <= 0) {
++        return;
++    }
++
++    const int blocks = total_tiles < 65535 ? (int) total_tiles : 65535;
++    const dim3 block_dims(LEGACY_GEMM_TILE, LEGACY_GEMM_TILE, 1);
++
++    k_legacy_gemm_f32<<<blocks, block_dims, 0, stream>>>(
++            src0, s00, s02, s03,
++            src1, s10, s12, s13,
++            dst,  s1,  s2,  s3,
++            ne01, ne11, ne10,
++            ne12, ne13, r2, r3,
++            tiles_m, tiles_n);
++
++    CUDA_CHECK(cudaGetLastError());
++}
+diff --git a/ggml/src/ggml-cuda/legacy-gemm.cuh b/ggml/src/ggml-cuda/legacy-gemm.cuh
+new file mode 100644
+index 0000000..89750b5
+--- /dev/null
++++ b/ggml/src/ggml-cuda/legacy-gemm.cuh
+@@ -0,0 +1,39 @@
++#pragma once
++
++// legacy-gemm.cuh — batched F32 GEMM for legacy NVIDIA (pre-Maxwell) GPUs.
++//
++// cuBLAS 11.x refuses to dispatch any of the generic GEMM entry points
++// (cublasGemmEx / cublasGemmStridedBatchedEx / cublasGemmBatchedEx) to
++// compute capability < 5.0 devices: every call returns
++// CUBLAS_STATUS_ARCH_MISMATCH — even for plain F32 GEMMs with
++// CUBLAS_GEMM_DEFAULT — although the sm_35 SGEMM cubins are present in
++// the library (verified on a GeForce GT 710, CUDA 11.4.48,
++// libcublas.so.11.5.2.43). Only the legacy cublasSgemm* family dispatches
++// to Kepler hardware.
++//
++// ggml-cuda.cu uses this kernel for the batched shapes (attention KQ/KQV
++// and other per-head matmuls) on cc < 5.0 NVIDIA devices; single-matrix
++// GEMMs keep using legacy cublasSgemm.
++
++#include "ggml-cuda.h"
++
++#include <cuda_runtime.h>
++
++#include <stdint.h>
++
++// Computes, for every batch index (i12, i13):
++//
++//   dst[i12,i13][i01,i11] = sum_k src0[i02,i03][i01,k] * src1[i12,i13][k,i11]
++//
++// with broadcast indices i02 = i12/r2, i03 = i13/r3 (same mapping as
++// k_compute_batched_ptrs / cublasGemmBatchedEx in ggml-cuda.cu).
++// All strides are in elements (floats). alpha is folded by the caller if
++// needed; this computes a plain C = A^T * B product with beta = 0.
++// Works on every compute capability >= 3.0 (no arch-specific intrinsics).
++void ggml_cuda_mul_mat_batched_f32_legacy(
++        const float * src0, int64_t s00, int64_t s02, int64_t s03,
++        const float * src1, int64_t s10, int64_t s12, int64_t s13,
++        float       * dst,  int64_t s1,  int64_t s2,  int64_t s3,
++        int64_t ne01, int64_t ne11, int64_t ne10,
++        int64_t ne12, int64_t ne13, int64_t r2, int64_t r3,
++        cudaStream_t stream);
+-- 
+2.47.3

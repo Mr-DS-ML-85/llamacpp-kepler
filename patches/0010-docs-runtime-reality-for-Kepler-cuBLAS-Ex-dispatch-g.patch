@@ -1,0 +1,201 @@
+From 176b5c515ae200be58d00b354dc8ac76700481c7 Mon Sep 17 00:00:00 2001
+From: Kepler Patch Builder <kepler-patch@example.invalid>
+Date: Sun, 13 Dec 2026 07:56:45 +0000
+Subject: [PATCH 10/10] =?UTF-8?q?docs:=20runtime=20reality=20for=20Kepler?=
+ =?UTF-8?q?=20=E2=80=94=20cuBLAS=20Ex=20dispatch=20gap,=20MMVQ=20decode,?=
+ =?UTF-8?q?=20NVRTC=20ceiling?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Rewrite the claims the GT 710 bug report contradicted and document the
+fix delivered in patch 0008:
+
+  - execution model: prefill batches dequantize to F32 (not f16 — Kepler
+    has no fast fp16 ALUs), single-matrix GEMMs dispatch via legacy
+    cublasSgemm, batched GEMMs via ggml-cuda/legacy-gemm.cu; document
+    the GGML_CUDA_KEPLER_LEGACY_BLAS_BATCHED=1 opt-in with its automatic
+    fallback
+  - runtime status: the series as of 0001-0007 was compile-verified
+    only and aborted with CUBLAS_STATUS_ARCH_MISMATCH on the first
+    prompt-processing matmul on real hardware; say so plainly
+  - new "Runtime troubleshooting" section: the cuBLAS Ex dispatch gap
+    (with the probe evidence), the conda-prefix link failures (0009),
+    unknown-architecture GGUF segfaults (LFM3-style, upstream loader
+    issue, not Kepler), and the "no kernel image" case
+  - NVRTC ceiling: why runtime-JIT of modern kernels cannot reach sm_35
+    (NVRTC 12+ cannot emit it, the 470 driver PTX JIT stops at PTX ISA
+    7.4) and why cuda13to11.py targets offline translation
+  - performance section: benchmarking guidance for the new paths, new
+    tuning knob
+---
+ README-KEPLER.md | 103 +++++++++++++++++++++++++++++++++++++++++------
+ 1 file changed, 90 insertions(+), 13 deletions(-)
+
+diff --git a/README-KEPLER.md b/README-KEPLER.md
+index 371b12f..d683e13 100644
+--- a/README-KEPLER.md
++++ b/README-KEPLER.md
+@@ -5,6 +5,12 @@ current llama.cpp `main`, targeted at small cards like the **GeForce GT 710 2GB
+ 
+ * a single-switch CMake option `GGML_CUDA_KEPLER=ON` that produces a working `sm_35`/`sm_37` CUDA build,
+ * a runtime flag `--kepler-preset {balanced,gen-max,prefill-max,hybrid}` with VRAM-tuned defaults,
++* a **runtime fix for the cuBLAS 11.x dispatch gap** (patch 0008): on compute < 5.0, cuBLAS
++  only dispatches the legacy `cublasSgemm*` entry points — every `*Ex`/batched GEMM returns
++  `CUBLAS_STATUS_ARCH_MISMATCH` and aborted the first prompt-processing matmul. Patch 0008
++  forces F32 compute, routes single-matrix GEMMs through legacy `cublasSgemm` and batched
++  GEMMs through a hand-written tiled F32 GEMM kernel (`ggml-cuda/legacy-gemm.cu`) that the
++  hardware can actually execute,
+ * KV-cache quantization presets — `--kv int8`, `--kv int4`, `--kv k8v4`, `--kv k4v4` — composed from
+   stock llama.cpp flags, with the TurboQuant-style randomized KV rotation (`--kv-rot`, patch 0004),
+ * MFlashKV-style **host-RAM KV cache** (`--host-kv`, patch 0005): the streaming attention kernels
+@@ -66,9 +72,15 @@ the `cuda-nvcc`/`cuda-cudart`/`libcublas`/`cuda-cccl`/`cuda-nvml-dev` 11.4 debs)
+ the full `ggml-cuda` backend and `llama-app` compile and link for `sm_35` with zero source
+ changes, and `cuobjdump --list-elf` confirms 114 native Kepler SASS kernel images embedded in
+ the resulting `llama-app` binary (plus `compute_35` PTX so sm_37 parts can JIT) — including the
+-quantized decode kernels, which is what makes every GGUF format below work. Runtime on
+-physical Kepler hardware was not possible in that environment — run the smoke test above after
+-your first build.
++quantized decode kernels, which is what makes every GGUF format below work.
++
++**Runtime status (2026-12-13, reported on a real GT 710):** the patch series as of 0001-0007
++compiled and linked but could not run a single GPU-accelerated inference — the first batched
++attention matmul aborted with `CUBLAS_STATUS_ARCH_MISMATCH` (details in
++[Troubleshooting](#runtime-troubleshooting)). Patch 0008 re-routes those calls to entry points
++the hardware executes; its batched-GEMM kernel index math is validated against a reference GEMM,
++but end-to-end token generation on the card still needs your smoke test — run it after your
++first build and compare `-ngl 0` vs `-ngl all`.
+ 
+ ## Quick start
+ 
+@@ -103,7 +115,9 @@ If you are starting from pristine upstream `main`:
+ git clone https://github.com/ggml-org/llama.cpp && cd llama.cpp
+ git am /path/to/patches/00*.patch      # 0001 cmake, 0002 CLI flag, 0003 kepler extras,
+                                        # 0004 TurboQuant rotation, 0005 KV streaming,
+-                                       # 0006 cuda13to11 translator, 0007 script refresh
++                                       # 0006 cuda13to11 translator, 0007 script refresh,
++                                       # 0008 legacy-GEMM runtime fix,
++                                       # 0009 conda toolkit build fix, 0010 docs
+ ```
+ 
+ ## Build options
+@@ -185,10 +199,18 @@ Every GGUF tensor type in current `main` compiles sm_35 kernels, so **all of the**
+    matmuls (including the attention K read) consume the packed 4/8-bit data directly.
+ 2. **Prefill / large batches (GEMM)**: the fused integer-kernel path (MMQ) requires *real*
+    `__dp4a` (CC 6.1) or tensor-core mma. `ggml_cuda_should_use_mmq()` (mmq.cu) therefore
+-   returns false on Kepler, and batches are **dequantized to f16 and multiplied with cuBLAS**.
+-   Correct, and at GT 710 speed it is cheap: prefill on this card is compute-bound
+-   (≈0.35 FP32 TFLOPS) long before it is bandwidth-bound, so the dequant detour costs a few
+-   percent, not a catastrophe.
++   returns false on Kepler, and batches are **dequantized to F32** — Kepler has no fast fp16
++   ALUs (`fast_fp16_hardware_available()` is false below Pascal), so the cuBLAS compute type
++   is F32, not f16. This is where **patch 0008** matters: cuBLAS 11.x refuses to dispatch its
++   generic `cublasGemmEx`/batched entry points to compute capability < 5.0 (see
++   [Troubleshooting](#runtime-troubleshooting)), so the series as of 0007 compiled cleanly
++   but aborted on the first prompt-processing matmul. Patch 0008 routes single-matrix GEMMs
++   (dense layer weights) through the legacy `cublasSgemm` entry point that does dispatch, and
++   batched GEMMs (attention KQ/KQV, including the GQA head broadcast) through the hand-written
++   tiled F32 GEMM in `ggml-cuda/legacy-gemm.cu`. Set `GGML_CUDA_KEPLER_LEGACY_BLAS_BATCHED=1`
++   to first try NVIDIA's own `cublasSgemmStridedBatched`/`cublasSgemmBatched` (same kernel
++   family as the working `cublasSgemm`, but unverified on real Kepler; any non-success status
++   falls back to the GGML kernel automatically).
+ 3. **FlashAttention**: disabled in Kepler builds (see above) — attention runs the classic
+    `KQ_softmax` path. This only matters for V-cache quantization (below).
+ 
+@@ -552,6 +574,21 @@ llama.cpp-style kernels use — not a full C++ re-architecting tool. Constructs
+ translate safely (clusters, TMA, raw cp.async) are reported as hard errors with pointers to
+ the gated-helper pattern instead of being silently broken.
+ 
++**Why translate *source* instead of JIT-compiling modern kernels at runtime (the NVRTC
++ceiling).** "Just compile the CUDA 13 kernel on the fly with NVRTC" cannot reach sm_35, at
++either layer:
++
++* **NVRTC 12+ cannot emit sm_35 at all** — Kepler code generation was physically removed from
++  every CUDA 12/13 compiler, NVRTC included. The newest NVRTC that still accepts
++  `--gpu-architecture=compute_35` is 11.8.
++* **The 470 legacy driver's PTX JIT is frozen at PTX ISA 7.4** (the CUDA 11.4 era). Kernels
++  built with CUDA 12/13 embed PTX 8.x+, which the driver refuses regardless of what generated it.
++* Therefore the ceiling for *any* runtime-JIT route on Kepler is: translate the source down to
++  the CUDA 11.4 surface (exactly what `cuda13to11.py` does) and hand it to NVRTC 11.4 / nvcc
++  11.4. Since nvcc 11.4 does the same translation statically with better optimization, the
++  translator targets the offline path; an NVRTC-11.4-backed `--kepler-jit` mode would only make
++  sense for user-supplied kernels, not for llama.cpp's own.
++
+ ## Performance expectations (and how to tune)
+ 
+ Honest framing: these are **derived estimates**, not measurements on your exact card — please
+@@ -563,9 +600,12 @@ memory bandwidth (PCIe 2.0 x8 to the host).
+   A 1B Q4 model (~0.8 GB) has a ~50 tok/s theoretical ceiling; small-GPU efficiency is typically
+   10-25 % of ceiling, so **roughly 5-12 tok/s** is the realistic band for 1B fully offloaded,
+   a bit less for 1.5-2B.
+-* **Prompt processing (prefill)** is compute bound: the card delivers ≈0.3-0.37 FP32 TFLOPS, so
+-  expect tens of tok/s for 1B-class models — CPU prefill may even beat the GPU for long prompts;
+-  benchmark with `llama-bench -m model.gguf -p 128,512 -n 0` with and without `-ngl 0`.
++* **Prompt processing (prefill)** is compute bound: the card delivers ≈0.3-0.37 FP32 TFLOPS. With
++  patch 0008 the dense-weight GEMMs run on NVIDIA's tuned legacy SGEMM and the batched attention
++  GEMMs on the `legacy-gemm.cu` tiled kernel — derived estimate only, so benchmark
++  `llama-bench -m model.gguf -p 128,512 -n 0` with and without `-ngl 0`; for long prompts a
++  4-core AVX2 CPU can still be competitive, while the GPU wins clearly on short prompts and on
++  keeping the whole pipeline on one device.
+ * **Hybrid (3-4B)**: the GPU-resident layers offload real matmul work from your CPU, but the CPU
+   still streams its own layers from system RAM each token — you get a moderate speedup over
+   pure CPU, bounded by CPU and PCIe traffic.
+@@ -580,7 +620,11 @@ Tuning knobs, in order of impact:
+ 5. KV cache quantization: `--kv int8` (K = q8_0) is safe VRAM relief on Kepler — K-side
+    quantization needs no FlashAttention. A quantized **V** cache requires FA, is unavailable in
+    Kepler builds, and errors without FA — do not pass `-ctv` by hand on this card.
+-6. If you OOM at load: lower `-c` first, then `-ngl`. `--fit` only shrinks contexts you never set
++6. `GGML_CUDA_KEPLER_LEGACY_BLAS_BATCHED=1` (env, patch 0008) — prefill attention GEMMs first
++   try NVIDIA's legacy `cublasSgemmStridedBatched`/`cublasSgemmBatched` instead of the GGML
++   tiled kernel, with automatic fallback on any error status. May be faster; unverified on real
++   Kepler, so benchmark both ways and keep the setting that wins.
++7. If you OOM at load: lower `-c` first, then `-ngl`. `--fit` only shrinks contexts you never set
+    explicitly (`-c 0`), so explicit preset values are kept — by design, so results are predictable.
+ 
+ ## CI
+@@ -589,9 +633,42 @@ Tuning knobs, in order of impact:
+ `ggml-cuda`, inside the official `nvidia/cuda:11.4.2-devel-ubuntu20.04` container (GCC 9 host,
+ CMake via pip). It asserts the configuration really produced `sm_35`, links `llama-app` and runs
+ the cuda13to11 translator self-test (its translated corpus must also compile for sm_35).
+-No GPU is needed for this job — it is a compile/link smoke test. Runtime behavior on your
++No GPU is needed for this job — it is a compile/link smoke test. In the *patch-series repository*
++(Mr-DS-ML-85/llamacpp-kepler) the workflow additionally clones upstream `main` at the pinned
++base commit and `git am`s the whole series before building, so the patches themselves — not just
++the committed tree — are what CI proves compilable for sm_35. Runtime behavior on your
+ GT 710 is the thing GitHub runners cannot verify, so run the smoke test above after your first build.
+ 
++## Runtime troubleshooting
++
++Symptoms seen on real hardware, with their causes and fixes:
++
++* **`CUDA error: CUBLAS_STATUS_ARCH_MISMATCH` in `ggml_cuda_mul_mat_cublas_impl` during
++  prompt processing** — cuBLAS 11.x refuses to dispatch `cublasGemmEx`/
++  `cublasGemmStridedBatchedEx`/`cublasGemmBatchedEx` to compute capability < 5.0, even for
++  plain F32 with `CUBLAS_GEMM_DEFAULT`, although the sm_35 SGEMM cubins are present in the
++  library (`cuobjdump --list-elf` lists them) and the legacy `cublasSgemm` works. Reproduced on
++  a GT 710 (GK208B) with CUDA 11.4.48 / libcublas.so.11.5.2.43; a standalone probe confirmed
++  only the legacy `cublasSgemm*` family dispatches. **Fixed by patch 0008** (batched GEMMs re-routed
++  to the GGML tiled kernel, single-matrix GEMMs to legacy `cublasSgemm`). Without 0008 the build
++  compiles, links, loads the model — and aborts on the first attention matmul; `-ngl 0` was the
++  only working mode.
++* **Toolkit in a conda prefix: `test-tokenizer-0` / `test-unicode` / `test-llama-context` fail
++  to link** (undefined libcudart symbols) and the build stops although the main targets are
++  fine — those three targets link `CUDA::cudart` directly and a conda prefix is not on the
++  default linker search path. **Fixed in the build script (patch 0009)**: it now exports
++  `LIBRARY_PATH`/`LD_LIBRARY_PATH` from `$CUDA_PATH/lib*` and bakes an rpath into the binaries.
++  Manually: `LIBRARY_PATH=$CONDA_PREFIX/lib cmake --build ...` resumes and completes.
++* **A specific GGUF segfaults during load, even with `-ngl 0`** — if it reproduces on CPU, it is
++  not a Kepler problem: the model architecture is newer than the base commit the series targets
++  (e.g. LFM3-style MoE layouts against an older `llama.cpp`), and the loader crashes instead of
++  rejecting the unknown architecture cleanly — worth reporting upstream. Fix: use a model whose
++  architecture the base commit supports, or rebase the patch series onto newer upstream `main`
++  (the patches are small and mostly independent).
++* **`no kernel image available for execution on the device`** — your build contains no sm_35
++  code (missing patches or `CMAKE_CUDA_ARCHITECTURES` overridden). Re-run
++  `kepler/build-linux-kepler.sh` and check that the configure step prints the Kepler arch list.
++
+ ## Frequently asked questions
+ 
+ * **Can I use CUDA 12.x with Kepler?** No — Kepler code generation was physically removed from
+-- 
+2.47.3

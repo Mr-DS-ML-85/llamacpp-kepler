@@ -1,0 +1,81 @@
+From 025dfdb26d5ec549e427ba91199e0ff2136d0e8e Mon Sep 17 00:00:00 2001
+From: Kepler Patch Builder <kepler-patch@example.invalid>
+Date: Sun, 13 Dec 2026 07:54:54 +0000
+Subject: [PATCH 09/10] kepler: build script support for non-/usr/local/cuda
+ toolkits (conda)
+
+A CUDA 11.4 toolkit living in a conda prefix (CUDA_PATH=~/miniconda3) is
+not on the default linker search path: the three test binaries that link
+CUDA::cudart directly (test-tokenizer-0, test-unicode,
+test-llama-context) fail with undefined references to libcudart symbols,
+stopping the build at 500/604 even though the main targets are fine
+(reported on a GT 710 box: resuming with LIBRARY_PATH=$CONDA_PREFIX/lib
+completes 108/108).
+
+The script now:
+
+  - locates the toolkit library dir ($CUDA_PATH/lib64 or lib) and, for
+    any prefix other than /usr/local/cuda, exports LIBRARY_PATH and
+    LD_LIBRARY_PATH for the configure/build steps
+  - passes -DCMAKE_BUILD_RPATH/-DCMAKE_INSTALL_RPATH so the built
+    binaries also find libcudart/libcublas at runtime without the user
+    exporting anything
+
+The header comment documents the CUDA_PATH=conda-prefix usage.
+---
+ kepler/build-linux-kepler.sh | 26 +++++++++++++++++++++++++-
+ 1 file changed, 25 insertions(+), 1 deletion(-)
+
+diff --git a/kepler/build-linux-kepler.sh b/kepler/build-linux-kepler.sh
+index e18c140..d45393a 100755
+--- a/kepler/build-linux-kepler.sh
++++ b/kepler/build-linux-kepler.sh
+@@ -16,7 +16,10 @@
+ #   ./build-linux-kepler.sh [build_dir]        # default build dir: build-kepler
+ #
+ # Environment overrides:
+-#   CUDA_PATH      path to the CUDA toolkit (default: /usr/local/cuda)
++#   CUDA_PATH      path to the CUDA toolkit (default: /usr/local/cuda; conda
++#                  prefixes work too, e.g. CUDA_PATH=$HOME/miniconda3 - the
++#                  script then adds $CUDA_PATH/lib* to LIBRARY_PATH,
++#                  LD_LIBRARY_PATH and the build rpath for you)
+ #   CUDA_ARCHS     CUDA architectures (default: 35 = SASS+PTX for compute_35)
+ #                  use "35;37" to also emit native SASS for sm_37 (Titan, K20, K80)
+ #   HOST_CC        explicit host compiler binary for nvcc (e.g. g++-10)
+@@ -36,6 +39,26 @@ EXTRA_CMAKE="${EXTRA_CMAKE:-}"
+ 
+ say() { printf 'build-linux-kepler.sh: %s\n' "$*" >&2; }
+ 
++# --- make toolkits outside /usr/local/cuda linkable ----------------------------------------
++# Conda, distro or user-local CUDA installs (CUDA_PATH=~/miniconda3 and friends)
++# are not on the default linker path: targets that link CUDA::cudart directly
++# (test-tokenizer-0, test-unicode, test-llama-context, ...) fail with undefined
++# references to libcudart symbols and the build stops even though the main
++# targets are fine. Export LIBRARY_PATH (compile-time link search) and
++# LD_LIBRARY_PATH (runtime search), and bake an rpath into the binaries so they
++# also run without the user exporting anything.
++CUDA_LIBDIR="${CUDA_PATH}/lib64"
++[ -d "${CUDA_LIBDIR}" ] || CUDA_LIBDIR="${CUDA_PATH}/lib"
++if [ -d "${CUDA_LIBDIR}" ] && [ "${CUDA_LIBDIR}" != "/usr/local/cuda/lib64" ]; then
++    export LIBRARY_PATH="${CUDA_LIBDIR}${LIBRARY_PATH:+:${LIBRARY_PATH}}"
++    export LD_LIBRARY_PATH="${CUDA_LIBDIR}${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
++    say "using CUDA libraries from ${CUDA_LIBDIR} (added to LIBRARY_PATH/LD_LIBRARY_PATH + rpath)"
++fi
++RPATH_ARGS=""
++if [ -d "${CUDA_LIBDIR}" ] && [ "${CUDA_LIBDIR}" != "/usr/local/cuda/lib64" ]; then
++    RPATH_ARGS="-DCMAKE_BUILD_RPATH=${CUDA_LIBDIR} -DCMAKE_INSTALL_RPATH=${CUDA_LIBDIR}"
++fi
++
+ # --- locate nvcc ---------------------------------------------------------------------------
+ if ! command -v nvcc >/dev/null 2>&1 && [ ! -x "${CUDA_PATH}/bin/nvcc" ]; then
+     say "ERROR: nvcc not found (neither in PATH nor at ${CUDA_PATH}/bin/nvcc)."
+@@ -92,6 +115,7 @@ cmake -B "${BUILD_DIR}" -G Ninja \
+     -DCMAKE_CUDA_COMPILER="${NVCC}" \
+     -DCUDAToolkit_ROOT="${CUDA_PATH}" \
+     -DCMAKE_CUDA_HOST_COMPILER="${HOST_CC}" \
++    ${RPATH_ARGS} \
+     ${EXTRA_CMAKE}
+ 
+ cmake --build "${BUILD_DIR}" -j"$(nproc)"
+-- 
+2.47.3
