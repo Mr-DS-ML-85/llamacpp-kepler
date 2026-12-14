@@ -79,7 +79,7 @@ index 371b12f..d683e13 100644
  ```
  
  ## Build options
-@@ -185,10 +199,18 @@ Every GGUF tensor type in current `main` compiles sm_35 kernels, so **all of the**
+@@ -185,10 +199,18 @@ Every GGUF tensor type in current `main` compiles sm_35 kernels, so **all of the
     matmuls (including the attention K read) consume the packed 4/8-bit data directly.
  2. **Prefill / large batches (GEMM)**: the fused integer-kernel path (MMQ) requires *real*
     `__dp4a` (CC 6.1) or tensor-core mma. `ggml_cuda_should_use_mmq()` (mmq.cu) therefore
@@ -199,3 +199,4 @@ index 371b12f..d683e13 100644
  * **Can I use CUDA 12.x with Kepler?** No — Kepler code generation was physically removed from
 -- 
 2.47.3
+
