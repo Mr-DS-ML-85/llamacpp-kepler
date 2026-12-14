@@ -1,7 +1,11 @@
 name: Kepler (sm_35/37) CUDA build
 
-# Compile-checks the GGML_CUDA_KEPLER path with the exact toolchain Kepler needs:
-# CUDA 11.4 + a GCC new enough for the rest of the code but old enough for nvcc.
+# Compile-checks the GGML_CUDA_KEPLER patch series with the exact toolchain
+# Kepler needs: CUDA 11.4 + a GCC new enough for the rest of the code but old
+# enough for nvcc. This repository contains the patch series (not the llama.cpp
+# tree), so the job clones upstream main at the pinned base commit and applies
+# every patch with `git am` before building — what CI proves compilable for
+# sm_35 is the series itself.
 # No GPU is required, this is a link/compile smoke test only.
 
 on:
@@ -9,20 +13,20 @@ on:
   push:
     branches: [main]
     paths:
-      - 'ggml/src/ggml-cuda/**'
-      - 'ggml/CMakeLists.txt'
-      - 'ggml/cmake/**'
+      - 'patches/**'
       - 'kepler/**'
-      - 'scripts/cuda13to11.py'
+      - 'github-workflow/**'
       - '.github/workflows/kepler-cuda.yml'
   pull_request:
     paths:
-      - 'ggml/src/ggml-cuda/**'
-      - 'ggml/CMakeLists.txt'
-      - 'ggml/cmake/**'
+      - 'patches/**'
       - 'kepler/**'
-      - 'scripts/cuda13to11.py'
+      - 'github-workflow/**'
       - '.github/workflows/kepler-cuda.yml'
+
+env:
+  KEPLER_UPSTREAM: https://github.com/ggml-org/llama.cpp
+  KEPLER_BASE_SHA: 65c49a2e29a4d87e03e2de4ad4a95141409a17e6
 
 jobs:
   cuda-kepler:
@@ -37,7 +41,7 @@ jobs:
           apt-get install -y --no-install-recommends git python3-pip ninja-build
           pip3 install "cmake==3.31.6"
 
-      - name: Checkout
+      - name: Checkout (patch series)
         uses: actions/checkout@v4
 
       - name: Syntax-check helper scripts
@@ -45,15 +49,30 @@ jobs:
           bash -n kepler/build-linux-kepler.sh
           bash -n kepler/run-kepler.sh
 
+      - name: Apply the patch series to upstream at the pinned base
+        run: |
+          git init llama-cpp
+          git -C llama-cpp remote add origin "${KEPLER_UPSTREAM}"
+          git -C llama-cpp fetch --depth 1 origin "${KEPLER_BASE_SHA}"
+          git -C llama-cpp checkout FETCH_HEAD
+          git -C llama-cpp config user.email "ci@kepler.invalid"
+          git -C llama-cpp config user.name  "Kepler CI"
+          # cd first: with `git -C` the ../patches glob would be expanded by
+          # the runner's shell relative to the workspace, where ../patches
+          # does not exist, and git am would receive a literal '*'
+          cd llama-cpp
+          git am ../patches/*.patch
+          git log --oneline -12
+
       - name: cuda13to11 translator selftest (translated snippets must compile for sm_35)
         run: |
           # the container ships nvcc 11.4 and g++ 9 - exactly the toolchain the
           # translator targets; the FP8 shim part runs on the host CPU
-          python3 scripts/cuda13to11.py --selftest --check --arch sm_35
+          python3 llama-cpp/scripts/cuda13to11.py --selftest --check --arch sm_35
 
       - name: Configure (GGML_CUDA_KEPLER=ON)
         run: |
-          cmake -B build-kepler -G Ninja \
+          cmake -B llama-cpp/build-kepler -S llama-cpp -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
             -DGGML_CUDA=ON \
             -DGGML_CUDA_KEPLER=ON \
@@ -65,20 +84,22 @@ jobs:
 
       - name: Assert Kepler configuration
         run: |
-          grep -q "arch=compute_35" build-kepler/build.ninja \
-            || { echo "Kepler option did not set sm_35 code generation"; grep -o "gencode[^\"]*" build-kepler/build.ninja | head; exit 1; }
-          grep -q "GGML_CUDA_NO_FA" build-kepler/build.ninja \
+          grep -q "arch=compute_35" llama-cpp/build-kepler/build.ninja \
+            || { echo "Kepler option did not set sm_35 code generation"; grep -o "gencode[^\"]*" llama-cpp/build-kepler/build.ninja | head; exit 1; }
+          grep -q "GGML_CUDA_NO_FA" llama-cpp/build-kepler/build.ninja \
             || { echo "FlashAttention was not disabled for the Kepler build"; exit 1; }
-          grep -q "GGML_CUDA_KEPLER_KV_STREAM" build-kepler/build.ninja \
+          grep -q "GGML_CUDA_KEPLER_KV_STREAM" llama-cpp/build-kepler/build.ninja \
             || { echo "KV streaming kernels were not enabled"; exit 1; }
+          grep -q "legacy-gemm.cu" llama-cpp/build-kepler/build.ninja \
+            || { echo "patch 0008 legacy batched-GEMM kernel is not in the build"; exit 1; }
 
       - name: Build llama-app
-        run: cmake --build build-kepler --parallel "$(nproc)"
+        run: cmake --build llama-cpp/build-kepler --parallel "$(nproc)"
 
       - name: Smoke test binary (no GPU expected)
         run: |
           # binary name varies by tree: llama-app target may write llama-app or llama
-          for BIN in ./build-kepler/bin/llama-app ./build-kepler/bin/llama ./build-kepler/bin/llama-cli; do
+          for BIN in ./llama-cpp/build-kepler/bin/llama-app ./llama-cpp/build-kepler/bin/llama ./llama-cpp/build-kepler/bin/llama-cli; do
             [ -x "${BIN}" ] && break
           done
           echo "binary: ${BIN}"
