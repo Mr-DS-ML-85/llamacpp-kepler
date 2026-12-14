@@ -16,7 +16,10 @@
 #   ./build-linux-kepler.sh [build_dir]        # default build dir: build-kepler
 #
 # Environment overrides:
-#   CUDA_PATH      path to the CUDA toolkit (default: /usr/local/cuda)
+#   CUDA_PATH      path to the CUDA toolkit (default: /usr/local/cuda; conda
+#                  prefixes work too, e.g. CUDA_PATH=$HOME/miniconda3 - the
+#                  script then adds $CUDA_PATH/lib* to LIBRARY_PATH,
+#                  LD_LIBRARY_PATH and the build rpath for you)
 #   CUDA_ARCHS     CUDA architectures (default: 35 = SASS+PTX for compute_35)
 #                  use "35;37" to also emit native SASS for sm_37 (Titan, K20, K80)
 #   HOST_CC        explicit host compiler binary for nvcc (e.g. g++-10)
@@ -35,6 +38,26 @@ KEPLER_KV_STREAM="${KEPLER_KV_STREAM:-ON}"
 EXTRA_CMAKE="${EXTRA_CMAKE:-}"
 
 say() { printf 'build-linux-kepler.sh: %s\n' "$*" >&2; }
+
+# --- make toolkits outside /usr/local/cuda linkable ----------------------------------------
+# Conda, distro or user-local CUDA installs (CUDA_PATH=~/miniconda3 and friends)
+# are not on the default linker path: targets that link CUDA::cudart directly
+# (test-tokenizer-0, test-unicode, test-llama-context, ...) fail with undefined
+# references to libcudart symbols and the build stops even though the main
+# targets are fine. Export LIBRARY_PATH (compile-time link search) and
+# LD_LIBRARY_PATH (runtime search), and bake an rpath into the binaries so they
+# also run without the user exporting anything.
+CUDA_LIBDIR="${CUDA_PATH}/lib64"
+[ -d "${CUDA_LIBDIR}" ] || CUDA_LIBDIR="${CUDA_PATH}/lib"
+if [ -d "${CUDA_LIBDIR}" ] && [ "${CUDA_LIBDIR}" != "/usr/local/cuda/lib64" ]; then
+    export LIBRARY_PATH="${CUDA_LIBDIR}${LIBRARY_PATH:+:${LIBRARY_PATH}}"
+    export LD_LIBRARY_PATH="${CUDA_LIBDIR}${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
+    say "using CUDA libraries from ${CUDA_LIBDIR} (added to LIBRARY_PATH/LD_LIBRARY_PATH + rpath)"
+fi
+RPATH_ARGS=""
+if [ -d "${CUDA_LIBDIR}" ] && [ "${CUDA_LIBDIR}" != "/usr/local/cuda/lib64" ]; then
+    RPATH_ARGS="-DCMAKE_BUILD_RPATH=${CUDA_LIBDIR} -DCMAKE_INSTALL_RPATH=${CUDA_LIBDIR}"
+fi
 
 # --- locate nvcc ---------------------------------------------------------------------------
 if ! command -v nvcc >/dev/null 2>&1 && [ ! -x "${CUDA_PATH}/bin/nvcc" ]; then
@@ -92,6 +115,7 @@ cmake -B "${BUILD_DIR}" -G Ninja \
     -DCMAKE_CUDA_COMPILER="${NVCC}" \
     -DCUDAToolkit_ROOT="${CUDA_PATH}" \
     -DCMAKE_CUDA_HOST_COMPILER="${HOST_CC}" \
+    ${RPATH_ARGS} \
     ${EXTRA_CMAKE}
 
 cmake --build "${BUILD_DIR}" -j"$(nproc)"
